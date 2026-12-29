@@ -1,10 +1,84 @@
-/**
- * In-memory cache only: health data is never persisted to localStorage or
- * sessionStorage, and is cleared immediately on disconnect or session expiry.
- */
+import initSqlJs from 'sql.js';
+import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url';
 
-const collections = new Map();
-const meta = new Map();
+const DB_KEY = 'oura-analytics-sqlite';
+const SCHEMA_VERSION = 3;
+
+let dbPromise;
+
+function bytesToBase64(bytes) {
+  let binary = '';
+  const chunk = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunk) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(value) {
+  const binary = atob(value);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
+function persist(db) {
+  try {
+    localStorage.setItem(DB_KEY, bytesToBase64(db.export()));
+  } catch {
+    /* quota / private mode — best-effort */
+  }
+}
+
+function migrate(db) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL
+    )
+  `);
+  db.run(`
+    CREATE TABLE IF NOT EXISTS items (
+      collection TEXT NOT NULL,
+      id TEXT NOT NULL,
+      day TEXT,
+      payload TEXT NOT NULL,
+      PRIMARY KEY (collection, id)
+    )
+  `);
+  db.run('CREATE INDEX IF NOT EXISTS idx_items_collection_day ON items(collection, day)');
+
+  const versionRow = db.exec("SELECT value FROM meta WHERE key = 'schema_version'");
+  const version = Number(versionRow[0]?.values?.[0]?.[0] || 0);
+  if (version < SCHEMA_VERSION) {
+    // Drop legacy whole-dashboard blobs and any previously cached personal_info.
+    db.run('DROP TABLE IF EXISTS dashboard_cache');
+    db.run("DELETE FROM items WHERE collection = 'personal_info'");
+    db.run(
+      "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+      [String(SCHEMA_VERSION)],
+    );
+    persist(db);
+  }
+}
+
+async function openDb() {
+  if (!dbPromise) {
+    dbPromise = (async () => {
+      const SQL = await initSqlJs({ locateFile: () => wasmUrl });
+      let db;
+      try {
+        const saved = localStorage.getItem(DB_KEY);
+        db = saved ? new SQL.Database(base64ToBytes(saved)) : new SQL.Database();
+      } catch {
+        db = new SQL.Database();
+      }
+      migrate(db);
+      return db;
+    })();
+  }
+  return dbPromise;
+}
 
 export function itemDay(item) {
   if (!item || typeof item !== 'object') return null;
@@ -24,44 +98,91 @@ export function itemId(item, fallback = 'item') {
 
 export async function upsertCollectionItems(collection, items) {
   if (!Array.isArray(items) || !items.length) return;
-  let bucket = collections.get(collection);
-  if (!bucket) {
-    bucket = new Map();
-    collections.set(collection, bucket);
-  }
-  for (const [index, item] of items.entries()) {
-    bucket.set(itemId(item, String(index)), {
-      day: itemDay(item),
-      item,
-    });
+  try {
+    const db = await openDb();
+    db.run('BEGIN');
+    try {
+      for (const [index, item] of items.entries()) {
+        db.run(
+          `INSERT INTO items (collection, id, day, payload)
+           VALUES (?, ?, ?, ?)
+           ON CONFLICT(collection, id) DO UPDATE SET
+             day = excluded.day,
+             payload = excluded.payload`,
+          [
+            collection,
+            itemId(item, String(index)),
+            itemDay(item),
+            JSON.stringify(item),
+          ],
+        );
+      }
+      db.run('COMMIT');
+    } catch (error) {
+      db.run('ROLLBACK');
+      throw error;
+    }
+    persist(db);
+  } catch {
+    /* best-effort */
   }
 }
 
 export async function getCollectionItems(collection, { startDay = null, endDay = null } = {}) {
-  const bucket = collections.get(collection);
-  if (!bucket) return [];
-  const rows = [];
-  for (const { day, item } of bucket.values()) {
-    if (startDay && endDay && day && (day < startDay || day > endDay)) continue;
-    if (startDay && !endDay && day && day < startDay) continue;
-    if (!startDay && endDay && day && day > endDay) continue;
-    rows.push({ day: day || '', item });
+  try {
+    const db = await openDb();
+    let sql = 'SELECT payload FROM items WHERE collection = ?';
+    const params = [collection];
+    if (startDay && endDay) {
+      sql += ' AND (day IS NULL OR (day >= ? AND day <= ?))';
+      params.push(startDay, endDay);
+    } else if (startDay) {
+      sql += ' AND (day IS NULL OR day >= ?)';
+      params.push(startDay);
+    } else if (endDay) {
+      sql += ' AND (day IS NULL OR day <= ?)';
+      params.push(endDay);
+    }
+    sql += ' ORDER BY day ASC';
+    const result = db.exec(sql, params);
+    const rows = result[0]?.values || [];
+    return rows.map(([payload]) => JSON.parse(payload));
+  } catch {
+    return [];
   }
-  rows.sort((a, b) => a.day.localeCompare(b.day));
-  return rows.map((row) => row.item);
 }
 
 export async function getMeta(key) {
-  return meta.has(key) ? meta.get(key) : null;
+  try {
+    const db = await openDb();
+    const result = db.exec('SELECT value FROM meta WHERE key = ?', [key]);
+    return result[0]?.values?.[0]?.[0] ?? null;
+  } catch {
+    return null;
+  }
 }
 
 export async function setMeta(key, value) {
-  meta.set(key, String(value));
+  try {
+    const db = await openDb();
+    db.run(
+      `INSERT INTO meta (key, value) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      [key, String(value)],
+    );
+    persist(db);
+  } catch {
+    /* best-effort */
+  }
 }
 
 export function clearCache() {
-  collections.clear();
-  meta.clear();
+  dbPromise = undefined;
+  try {
+    localStorage.removeItem(DB_KEY);
+  } catch {
+    /* private mode / blocked storage */
+  }
 }
 
 export function cacheAge(fetchedAt) {

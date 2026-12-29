@@ -119,11 +119,11 @@ export function useDashboard() {
     try {
       const authenticated = await checkSession();
       if (!authenticated) {
-        clearCache();
-        setDashboard(null);
         setConnected(false);
         setNotice(authNotice?.error ? authNotice : {
-          message: 'Connect your Oura account to get started.',
+          message: cached
+            ? 'Showing cached history. Connect Oura to refresh.'
+            : 'Connect your Oura account to get started.',
           error: false,
         });
         return;
@@ -136,21 +136,24 @@ export function useDashboard() {
       setDashboard(data);
       setNotice({
         message: data.cache?.reusedHistory
-          ? 'Updated recent days. Older history served from memory.'
+          ? 'Updated recent days. Older history served from local cache.'
           : '',
         error: false,
       });
     } catch (error) {
       if (error.status === 401) {
         clearSession();
-        clearCache();
-        setDashboard(null);
         setConnected(false);
-        setNotice({ message: error.message, error: true });
+        setNotice({
+          message: cached
+            ? `Showing cached history. ${error.message}`
+            : error.message,
+          error: true,
+        });
       } else if (cached) {
         setDashboard(cached);
         setNotice({
-          message: `Showing cached session data. ${error.message}`,
+          message: `Showing cached history. ${error.message}`,
           error: true,
         });
       } else {

@@ -196,7 +196,7 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   if (onProgress) {
     onProgress(covered
       ? 'Updating recent days…'
-      : 'Loading history into memory…');
+      : 'Loading history into local cache…');
   }
 
   const errors = {};

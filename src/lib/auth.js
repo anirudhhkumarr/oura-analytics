@@ -3,7 +3,6 @@ import { OURA_API_BASE } from './config.js';
 const SESSION_KEY = 'oura-analytics-session';
 const LEGACY_STORAGE_KEYS = [
   'oura-analytics-tokens',
-  'oura-analytics-sqlite',
 ];
 const LEGACY_SESSION_KEYS = [
   'oura-analytics-oauth-state',
