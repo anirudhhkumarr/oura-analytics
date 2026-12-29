@@ -1,22 +1,19 @@
-import { OURA_API_BASE } from './config.js';
-import { accessToken, getApiBase } from './auth.js';
+import { fetchCredentialsMode, getApiBase } from './auth.js';
 import {
   getCollectionItems,
   getMeta,
-  getSingleton,
   setMeta,
   upsertCollectionItems,
-  upsertSingleton,
 } from './cache.js';
 
 /** Days that Oura may still revise (tonight's sleep / today's activity). */
 const MUTABLE_DAYS = 2;
 
-/** Dense beat-level series — only refresh the mutable window to protect localStorage. */
+/** Dense beat-level series — only refresh the mutable window. */
 const DENSE_TIMESERIES = new Set(['interbeat_interval']);
 
 /**
- * Every Oura usercollection route we know about.
+ * Oura usercollection routes rendered by analytics (`personal_info` excluded).
  * date: start_date/end_date · datetime: start_datetime/end_datetime · none: no range filter
  */
 const COLLECTIONS = [
@@ -46,21 +43,28 @@ const COLLECTIONS = [
 const CACHE_COLLECTIONS = COLLECTIONS.map((c) => c.name);
 
 async function oura(path, query = {}) {
-  const token = await accessToken();
   const apiRoot = getApiBase();
+  const credentials = fetchCredentialsMode();
   const data = [];
   let nextToken;
   do {
-    const url = new URL(`${apiRoot}/v2${path}`, location.origin);
+    const url = new URL(`${apiRoot}/api/v2${path}`, location.origin);
     Object.entries({ ...query, ...(nextToken ? { next_token: nextToken } : {}) })
       .forEach(([key, value]) => url.searchParams.set(key, value));
     let response;
     try {
-      response = await fetch(url, { headers: { Authorization: `Bearer ${token}` } });
-    } catch (error) {
-      throw new Error(
-        `Could not reach the Oura API (${error.message}). Please try again shortly.`,
-      );
+      response = await fetch(url, {
+        method: 'GET',
+        credentials,
+        headers: { Accept: 'application/json' },
+      });
+    } catch {
+      throw new Error('Could not reach the Oura proxy. Please try again shortly.');
+    }
+    if (response.status === 401) {
+      const error = new Error('Your session expired. Please connect your Oura account again.');
+      error.status = 401;
+      throw error;
     }
     if (!response.ok) {
       throw new Error(`Oura API request failed (${response.status}) for ${path}.`);
@@ -153,14 +157,12 @@ async function loadRawFromCache(startDay, endDay) {
   for (const name of CACHE_COLLECTIONS) {
     raw[name] = { data: await getCollectionItems(name, { startDay, endDay }) };
   }
-  const personal = await getSingleton('personal_info');
-  raw.personal_info = personal || { data: [] };
   return raw;
 }
 
 /**
- * Fetch dashboard data, reusing immutable older days from SQLite and only
- * refreshing the recent mutable window (and any historical gaps).
+ * Fetch dashboard data through the Worker session proxy, reusing immutable
+ * older days from the in-memory cache and refreshing the mutable window.
  */
 export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   const endDay = isoDay(new Date());
@@ -174,7 +176,7 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   if (onProgress) {
     onProgress(covered
       ? 'Updating recent days…'
-      : 'Loading history into local cache…');
+      : 'Loading history into memory…');
   }
 
   const errors = {};
@@ -187,16 +189,9 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
       await upsertCollectionItems(name, page.data || []);
       fetchedAny = true;
     } catch (error) {
+      if (error.status === 401) throw error;
       errors[name] = error.message;
     }
-  }
-
-  try {
-    const personal = await oura('/usercollection/personal_info', {});
-    await upsertSingleton('personal_info', personal);
-    fetchedAny = true;
-  } catch (error) {
-    errors.personal_info = error.message;
   }
 
   if (!fetchedAny && Object.keys(errors).length) {
@@ -223,10 +218,14 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   return dashboard;
 }
 
-/** True when the worker has a webhook event newer than our last local fetch. */
+/** True when the worker has a webhook event newer than our last fetch. */
 export async function hasRemoteSyncUpdate(lastFetchAt) {
   try {
-    const response = await fetch(`${OURA_API_BASE}/sync-status`);
+    const response = await fetch(`${getApiBase()}/sync-status`, {
+      method: 'GET',
+      credentials: fetchCredentialsMode(),
+      headers: { Accept: 'application/json' },
+    });
     if (!response.ok) return false;
     const body = await response.json();
     const remote = Number(body.last_event_at || 0);
@@ -236,7 +235,7 @@ export async function hasRemoteSyncUpdate(lastFetchAt) {
   }
 }
 
-/** Build a dashboard view from local cache only (no network). */
+/** Build a dashboard view from the in-memory cache only (no network). */
 export async function loadCachedDashboard(days) {
   const endDay = isoDay(new Date());
   const startDay = addDays(endDay, -(Math.max(1, Number(days) || 30) - 1));

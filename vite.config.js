@@ -3,8 +3,7 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
-  // Relative base works for GitHub project Pages.
-  base: './',
+  base: '/',
   build: {
     outDir: 'dist',
     emptyOutDir: true,
@@ -12,15 +11,19 @@ export default defineConfig({
   server: {
     port: 5173,
     proxy: {
-      // Avoid browser CORS during local development.
-      '/oura-api': {
-        target: 'https://api.ouraring.com',
-        changeOrigin: true,
-        rewrite: (path) => path.replace(/^\/oura-api/, ''),
+      // Proxy auth, API, and sync status to local `wrangler dev` BFF worker.
+      '/auth': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: false,
+      },
+      '/api': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: false,
+      },
+      '/sync-status': {
+        target: 'http://127.0.0.1:8787',
+        changeOrigin: false,
       },
     },
-  },
-  optimizeDeps: {
-    exclude: ['sql.js'],
   },
 });

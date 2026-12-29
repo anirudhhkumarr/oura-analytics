@@ -1,9 +1,26 @@
 name = "oura-analytics-proxy"
 main = "oura-proxy.js"
-compatibility_date = "2024-11-01"
+compatibility_date = "2026-07-27"
 
+[vars]
+PUBLIC_WORKER_ORIGIN = "https://oura-analytics-proxy.anirudhkumar.workers.dev"
+ALLOWED_ORIGINS = "https://oura-analytics-proxy.anirudhkumar.workers.dev"
+
+[assets]
+directory = "../dist"
+binding = "ASSETS"
+not_found_handling = "single-page-application"
+run_worker_first = ["/auth/*", "/api/*", "/webhook", "/webhook/*", "/sync-status"]
+
+# Required for OAuth transactions, server-side sessions, and webhook replay protection:
 # Create with: npx wrangler kv namespace create SYNC
-# Then paste the id below and redeploy.
+# Then uncomment below, paste the real namespace id, and redeploy.
 # [[kv_namespaces]]
 # binding = "SYNC"
 # id = "REPLACE_WITH_KV_NAMESPACE_ID"
+
+# Optional multi-isolate rate limiting binding (in addition to per-isolate fallback):
+# [[ratelimits]]
+# name = "RATE_LIMITER"
+# namespace_id = "1001"
+# simple = { limit = 120, period = 60 }
