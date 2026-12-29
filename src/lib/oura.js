@@ -48,6 +48,18 @@ const COLLECTIONS = [
 
 const CACHE_COLLECTIONS = COLLECTIONS.map((c) => c.name);
 
+async function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function retryDelayMs(response, attempt) {
+  const retryAfter = Number(response.headers.get('Retry-After'));
+  if (Number.isFinite(retryAfter) && retryAfter > 0) {
+    return Math.min(retryAfter * 1000, 10_000);
+  }
+  return Math.min(750 * (2 ** attempt), 6_000);
+}
+
 async function oura(path, query = {}) {
   const apiRoot = getApiBase();
   const data = [];
@@ -57,13 +69,17 @@ async function oura(path, query = {}) {
     Object.entries({ ...query, ...(nextToken ? { next_token: nextToken } : {}) })
       .forEach(([key, value]) => url.searchParams.set(key, value));
     let response;
-    try {
-      response = await fetch(url, {
-        method: 'GET',
-        headers: { Accept: 'application/json', ...authHeaders() },
-      });
-    } catch {
-      throw new Error('Could not reach the Oura proxy. Please try again shortly.');
+    for (let attempt = 0; attempt <= 2; attempt += 1) {
+      try {
+        response = await fetch(url, {
+          method: 'GET',
+          headers: { Accept: 'application/json', ...authHeaders() },
+        });
+      } catch {
+        throw new Error('Could not reach the Oura proxy. Please try again shortly.');
+      }
+      if (response.status !== 429 || attempt === 2) break;
+      await sleep(retryDelayMs(response, attempt));
     }
     if (response.status === 401) {
       const error = new Error('Your session expired. Please connect your Oura account again.');
@@ -203,7 +219,7 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   let fetchedAny = false;
   let authError = null;
   const CHUNKED_COLLECTIONS = new Set(['heartrate']);
-  const FETCH_CONCURRENCY = 6;
+  const FETCH_CONCURRENCY = 4;
   const chunkedTasks = [];
   const otherTasks = [];
   const heartrateFloor = addDays(endDay, -(MAX_HEARTRATE_DAYS - 1));
@@ -212,7 +228,7 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
     const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
     if (CHUNKED_COLLECTIONS.has(name) && range === 'datetime') {
       const hrStart = windowStart < heartrateFloor ? heartrateFloor : windowStart;
-      for (const [cStart, cEnd] of chunkDateRange(hrStart, endDay, 7)) {
+      for (const [cStart, cEnd] of chunkDateRange(hrStart, endDay, 30)) {
         chunkedTasks.push({ name, path, query: rangeQuery(range, cStart, cEnd) });
       }
     } else {
