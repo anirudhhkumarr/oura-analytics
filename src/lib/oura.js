@@ -9,6 +9,12 @@ import {
 /** Days that Oura may still revise (tonight's sleep / today's activity). */
 const MUTABLE_DAYS = 2;
 
+/** Earliest date requested when viewing "All time" history. */
+const ALL_TIME_START = '2015-01-01';
+
+/** Cap high-frequency heartrate window so "All time" stays fast and under rate limits. */
+const MAX_HEARTRATE_DAYS = 90;
+
 /** Dense beat-level series — only refresh the mutable window. */
 const DENSE_TIMESERIES = new Set(['interbeat_interval']);
 
@@ -169,13 +175,18 @@ async function loadRawFromCache(startDay, endDay) {
   return raw;
 }
 
+function resolveStartDay(days, endDay) {
+  if (days === 'all') return ALL_TIME_START;
+  return addDays(endDay, -(Math.max(1, Number(days) || 30) - 1));
+}
+
 /**
  * Fetch dashboard data through the Worker session proxy, reusing immutable
  * older days from the in-memory cache and refreshing the mutable window.
  */
 export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   const endDay = isoDay(new Date());
-  const startDay = addDays(endDay, -(Math.max(1, Number(days) || 30) - 1));
+  const startDay = resolveStartDay(days, endDay);
   const mutableStart = addDays(endDay, -(MUTABLE_DAYS - 1));
   const immutableEnd = addDays(mutableStart, -1);
 
@@ -195,11 +206,13 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   const FETCH_CONCURRENCY = 6;
   const chunkedTasks = [];
   const otherTasks = [];
+  const heartrateFloor = addDays(endDay, -(MAX_HEARTRATE_DAYS - 1));
 
   for (const { name, path, range } of COLLECTIONS) {
     const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
     if (CHUNKED_COLLECTIONS.has(name) && range === 'datetime') {
-      for (const [cStart, cEnd] of chunkDateRange(windowStart, endDay, 7)) {
+      const hrStart = windowStart < heartrateFloor ? heartrateFloor : windowStart;
+      for (const [cStart, cEnd] of chunkDateRange(hrStart, endDay, 7)) {
         chunkedTasks.push({ name, path, query: rangeQuery(range, cStart, cEnd) });
       }
     } else {
@@ -274,7 +287,7 @@ export async function hasRemoteSyncUpdate(lastFetchAt) {
 /** Build a dashboard view from the in-memory cache only (no network). */
 export async function loadCachedDashboard(days) {
   const endDay = isoDay(new Date());
-  const startDay = addDays(endDay, -(Math.max(1, Number(days) || 30) - 1));
+  const startDay = resolveStartDay(days, endDay);
   const raw = await loadRawFromCache(startDay, endDay);
   const hasData = Object.values(raw).some((value) => (
     Array.isArray(value?.data) ? value.data.length > 0 : Boolean(value)

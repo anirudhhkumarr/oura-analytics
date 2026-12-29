@@ -25,6 +25,8 @@ export default function Header({
                 <option value="7">7 days</option>
                 <option value="30">30 days</option>
                 <option value="90">90 days</option>
+                <option value="365">1 year</option>
+                <option value="all">All time</option>
               </select>
             </span>
           </label>

@@ -12,7 +12,7 @@ import { fetchDashboard, hasRemoteSyncUpdate, loadCachedDashboard } from '../lib
 import { aggregateRows, availableMetricsFor, buildDailySeries } from '../lib/series.js';
 
 const UI_KEY = 'oura-analytics-ui';
-const VALID_DAYS = new Set(['7', '30', '90']);
+const VALID_DAYS = new Set(['7', '30', '90', '365', 'all']);
 const VALID_GRANULARITIES = new Set(['daily', 'weekly', 'monthly']);
 const VALID_LAGS = new Set([0, 1, 2, 3, 7]);
 
@@ -108,7 +108,7 @@ export function useDashboard() {
       if (authNotice) setNotice(authNotice);
     }
 
-    const cached = await loadCachedDashboard(Number(days));
+    const cached = await loadCachedDashboard(days);
     if (cached && !force) {
       setDashboard(cached);
       const when = cached.cache?.lastFetchAt
@@ -129,7 +129,7 @@ export function useDashboard() {
         return;
       }
       setConnected(true);
-      const data = await fetchDashboard(Number(days), {
+      const data = await fetchDashboard(days, {
         force,
         onProgress: (message) => setNotice({ message, error: false }),
       });
