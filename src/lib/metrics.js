@@ -120,6 +120,7 @@ export const NON_CORE_METRICS = new Set([
   'resilience_sleep',
   'resilience_daytime',
   'resilience_stress',
+  'vascular_age',
   // Redundant or secondary breakdowns
   'equivalent_walking_km',
   'total_calories',
