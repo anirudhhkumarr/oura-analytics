@@ -22,7 +22,7 @@ export function getApiBase() {
 
 export function getSessionToken() {
   try {
-    return sessionStorage.getItem(SESSION_KEY) || '';
+    return localStorage.getItem(SESSION_KEY) || '';
   } catch {
     return '';
   }
@@ -30,8 +30,8 @@ export function getSessionToken() {
 
 function saveSessionToken(token) {
   try {
-    if (token) sessionStorage.setItem(SESSION_KEY, token);
-    else sessionStorage.removeItem(SESSION_KEY);
+    if (token) localStorage.setItem(SESSION_KEY, token);
+    else localStorage.removeItem(SESSION_KEY);
   } catch {
     /* private mode / blocked storage */
   }
