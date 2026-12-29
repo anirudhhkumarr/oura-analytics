@@ -10,6 +10,13 @@ import {
 import { cacheAge, clearCache } from '../lib/cache.js';
 import { fetchDashboard, hasRemoteSyncUpdate, loadCachedDashboard } from '../lib/oura.js';
 import { aggregateRows, availableMetricsFor, buildDailySeries } from '../lib/series.js';
+import {
+  DEFAULT_TRIGGER_SETTINGS,
+  evaluateRecoveryAlerts,
+  isIsoDay,
+  localIsoDay,
+  sanitizeTriggerSettings,
+} from '../lib/triggers.js';
 
 const UI_KEY = 'oura-analytics-ui';
 const VALID_DAYS = new Set(['7', '30', '90', '365', 'all']);
@@ -32,6 +39,15 @@ function sanitizeUi(raw) {
   }
   const k = Number(raw.clusterK);
   if (Number.isInteger(k) && k >= 2 && k <= 6) clean.clusterK = k;
+  if (raw.triggerWindowDays != null || raw.triggerZThreshold != null) {
+    const trig = sanitizeTriggerSettings({
+      windowDays: raw.triggerWindowDays,
+      zThreshold: raw.triggerZThreshold,
+    });
+    if (raw.triggerWindowDays != null) clean.triggerWindowDays = trig.windowDays;
+    if (raw.triggerZThreshold != null) clean.triggerZThreshold = trig.zThreshold;
+  }
+  if (isIsoDay(raw.triggerDismissedDay)) clean.triggerDismissedDay = raw.triggerDismissedDay;
   return clean;
 }
 
@@ -86,6 +102,27 @@ export function useDashboard() {
     persistUi({ lag: value });
   }, [persistUi]);
 
+  const triggerSettings = useMemo(() => sanitizeTriggerSettings({
+    windowDays: ui.triggerWindowDays ?? DEFAULT_TRIGGER_SETTINGS.windowDays,
+    zThreshold: ui.triggerZThreshold ?? DEFAULT_TRIGGER_SETTINGS.zThreshold,
+  }), [ui.triggerWindowDays, ui.triggerZThreshold]);
+
+  const updateTriggerSettings = useCallback((patch) => {
+    const next = sanitizeTriggerSettings({ ...triggerSettings, ...patch });
+    persistUi({
+      triggerWindowDays: next.windowDays,
+      triggerZThreshold: next.zThreshold,
+    });
+  }, [persistUi, triggerSettings]);
+
+  const dismissAlertToday = useCallback(() => {
+    persistUi({ triggerDismissedDay: localIsoDay() });
+  }, [persistUi]);
+
+  const restoreAlert = useCallback(() => {
+    persistUi({ triggerDismissedDay: null });
+  }, [persistUi]);
+
   const daily = useMemo(() => {
     if (!dashboard?.raw) return { rows: [], metrics: [] };
     return buildDailySeries(dashboard.raw);
@@ -97,6 +134,16 @@ export function useDashboard() {
   );
 
   const metrics = useMemo(() => availableMetricsFor(rows), [rows]);
+
+  const recoveryAlert = useMemo(() => {
+    const allSleep = dashboard?.all_sleep || dashboard?.raw?.sleep?.data;
+    if (!Array.isArray(allSleep) || !allSleep.length) return null;
+    return evaluateRecoveryAlerts(allSleep, {
+      ...triggerSettings,
+      today: localIsoDay(),
+      dismissedDay: ui.triggerDismissedDay || null,
+    });
+  }, [dashboard, triggerSettings, ui.triggerDismissedDay]);
 
   const load = useCallback(async ({ force = false } = {}) => {
     setLoading(true);
@@ -214,5 +261,9 @@ export function useDashboard() {
     connect,
     disconnect,
     connected,
+    recoveryAlert,
+    updateTriggerSettings,
+    dismissAlertToday,
+    restoreAlert,
   };
 }

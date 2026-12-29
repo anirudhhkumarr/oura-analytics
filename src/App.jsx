@@ -5,6 +5,7 @@ import CorrelationPanel from './components/CorrelationPanel.jsx';
 import Header from './components/Header.jsx';
 import Notice from './components/Notice.jsx';
 import RegressionPanel from './components/RegressionPanel.jsx';
+import ResetAlert from './components/ResetAlert.jsx';
 import SummaryCards from './components/SummaryCards.jsx';
 import TimeseriesPanel from './components/TimeseriesPanel.jsx';
 import { useDashboard } from './hooks/useDashboard.js';
@@ -33,6 +34,10 @@ export default function App() {
     connect,
     disconnect,
     connected,
+    recoveryAlert,
+    updateTriggerSettings,
+    dismissAlertToday,
+    restoreAlert,
   } = useDashboard();
 
   const tsSelected = useMemo(
@@ -77,6 +82,12 @@ export default function App() {
 
       {ready ? (
         <>
+          <ResetAlert
+            alert={recoveryAlert}
+            onDismissToday={dismissAlertToday}
+            onRestoreDismiss={restoreAlert}
+            onSettingsChange={updateTriggerSettings}
+          />
           <TimeseriesPanel
             rows={rows}
             metrics={metrics}

@@ -272,8 +272,10 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   }
 
   const raw = await loadRawFromCache(startDay, endDay);
+  const allSleep = await getCollectionItems('sleep');
   raw.__errors = errors;
   const dashboard = buildDashboard(raw);
+  dashboard.all_sleep = allSleep;
   dashboard.cache = {
     fetchStart,
     startDay,
@@ -305,11 +307,13 @@ export async function loadCachedDashboard(days) {
   const endDay = isoDay(new Date());
   const startDay = resolveStartDay(days, endDay);
   const raw = await loadRawFromCache(startDay, endDay);
+  const allSleep = await getCollectionItems('sleep');
   const hasData = Object.values(raw).some((value) => (
     Array.isArray(value?.data) ? value.data.length > 0 : Boolean(value)
   ));
   if (!hasData) return null;
   const dashboard = buildDashboard(raw);
+  dashboard.all_sleep = allSleep;
   dashboard.cache = {
     fetchStart: null,
     startDay,
