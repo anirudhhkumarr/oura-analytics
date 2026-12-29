@@ -80,36 +80,69 @@ export const METRIC_DEFS = {
   blood_glucose: { label: 'Blood glucose', scale: 'magnitude', unit: '', roll: 'avg' },
 };
 
-export const DEFAULT_TS = ['sleep_score', 'readiness_score', 'activity_score', 'steps', 'average_hrv'];
-export const DEFAULT_CLUSTER = ['sleep_score', 'readiness_score', 'activity_score', 'steps'];
+export const DEFAULT_TS = ['average_hrv', 'lowest_heart_rate', 'total_sleep_hours', 'steps'];
+export const DEFAULT_CLUSTER = ['average_hrv', 'lowest_heart_rate', 'total_sleep_hours', 'steps'];
 
-export const CORE_METRICS = [
+export const NON_CORE_METRICS = new Set([
+  // Device & app metadata
+  'ring_battery',
+  'non_wear_hours',
+  'inactivity_alerts',
+  'tag_count',
+  'session_count',
+  'rest_mode',
+  'nap_count',
+  // Oura computed scores & contributor sub-scores
   'sleep_score',
   'readiness_score',
   'activity_score',
-  'average_hrv',
-  'lowest_heart_rate',
-  'total_sleep_hours',
-  'deep_sleep_hours',
-  'rem_sleep_hours',
-  'sleep_efficiency',
-  'steps',
-  'active_calories',
-  'stress_high',
-  'recovery_high',
-  'temperature_deviation',
-  'spo2',
-];
+  'sleep_deep_score',
+  'sleep_efficiency_score',
+  'sleep_latency_score',
+  'sleep_rem_score',
+  'sleep_restfulness_score',
+  'sleep_timing_score',
+  'sleep_total_score',
+  'hrv_balance',
+  'resting_heart_rate_score',
+  'activity_balance',
+  'body_temperature_score',
+  'previous_day_activity',
+  'previous_night',
+  'recovery_index',
+  'sleep_balance',
+  'activity_meet_targets',
+  'activity_move_hourly',
+  'activity_recovery_score',
+  'activity_stay_active',
+  'activity_training_freq',
+  'activity_training_vol',
+  'resilience_sleep',
+  'resilience_daytime',
+  'resilience_stress',
+  // Redundant or secondary breakdowns
+  'equivalent_walking_km',
+  'total_calories',
+  'time_in_bed_hours',
+  'restless_periods',
+  'temperature_trend',
+  'resting_hours',
+  'high_activity_hours',
+  'medium_activity_hours',
+  'low_activity_hours',
+  'average_met',
+  'workout_calories',
+  'workout_distance_km',
+  'workout_count',
+]);
 
-const CORE_METRIC_SET = new Set(CORE_METRICS);
-
-/** Split available metrics into primary core items (plus active selections) and optional extras. */
+/** Split available metrics into core health metrics (plus active selections) and optional extras. */
 export function partitionMetrics(available, selected = []) {
   const selectedSet = new Set(selected);
   const core = [];
   const extra = [];
   for (const key of available) {
-    if (CORE_METRIC_SET.has(key) || selectedSet.has(key)) core.push(key);
+    if (!NON_CORE_METRICS.has(key) || selectedSet.has(key)) core.push(key);
     else extra.push(key);
   }
   return { core, extra };

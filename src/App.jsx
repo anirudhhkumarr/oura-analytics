@@ -55,11 +55,12 @@ export default function App() {
 
   const regX = metrics.includes(ui.regX) ? ui.regX
     : metrics.includes('steps') ? 'steps'
-      : metrics.includes('sleep_score') ? 'sleep_score'
+      : metrics.includes('total_sleep_hours') ? 'total_sleep_hours'
         : metrics[0];
   const regY = metrics.includes(ui.regY) ? ui.regY
-    : metrics.includes('readiness_score') ? 'readiness_score'
-      : metrics.find((key) => key !== regX) || metrics[0];
+    : metrics.includes('average_hrv') ? 'average_hrv'
+      : metrics.includes('lowest_heart_rate') ? 'lowest_heart_rate'
+        : metrics.find((key) => key !== regX) || metrics[0];
 
   const ready = metrics.length >= 2;
 

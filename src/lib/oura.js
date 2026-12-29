@@ -107,11 +107,6 @@ function addDays(day, delta) {
   return isoDay(date);
 }
 
-function avg(rows, field) {
-  const values = rows.map((row) => row[field]).filter((value) => Number.isFinite(value));
-  return values.length ? Math.round(values.reduce((a, b) => a + b, 0) / values.length) : null;
-}
-
 function rangeQuery(range, startDay, endDay) {
   if (range === 'none') return {};
   if (range === 'datetime') {
@@ -149,9 +144,13 @@ function buildDashboard(raw) {
   }
   const daily = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
   const latest = (rows) => rows?.[rows.length - 1] || {};
-  const latestSleep = latest(raw.sleep?.data);
+  const sleepRows = raw.sleep?.data || [];
+  const latestLongSleep = [...sleepRows].reverse().find((s) => s?.type === 'long_sleep')
+    || [...sleepRows].reverse().find((s) => Number.isFinite(s?.total_sleep_duration))
+    || {};
   const latestActivity = latest(raw.daily_activity?.data);
   const latestSpo2 = latest(raw.daily_spo2?.data);
+  const round1 = (val) => (Number.isFinite(val) ? Math.round(val * 10) / 10 : null);
 
   return {
     daily,
@@ -166,12 +165,14 @@ function buildDashboard(raw) {
         ]),
     ),
     summary: {
-      sleep: avg(daily, 'sleep_score'),
-      readiness: avg(daily, 'readiness_score'),
-      activity: avg(daily, 'activity_score'),
-      steps: latestActivity.steps ?? null,
-      hrv: latestSleep.average_hrv ?? latestSleep.contributors?.hrv_balance ?? null,
-      spo2: latestSpo2.spo2_percentage?.average ?? null,
+      hrv: Number.isFinite(latestLongSleep.average_hrv) ? Math.round(latestLongSleep.average_hrv) : null,
+      rhr: Number.isFinite(latestLongSleep.lowest_heart_rate) ? Math.round(latestLongSleep.lowest_heart_rate) : null,
+      totalSleepHours: Number.isFinite(latestLongSleep.total_sleep_duration)
+        ? round1(latestLongSleep.total_sleep_duration / 3600)
+        : null,
+      efficiency: Number.isFinite(latestLongSleep.efficiency) ? Math.round(latestLongSleep.efficiency) : null,
+      steps: Number.isFinite(latestActivity.steps) ? latestActivity.steps : null,
+      spo2: round1(latestSpo2.spo2_percentage?.average),
     },
   };
 }
