@@ -809,7 +809,9 @@ function bytesToBase64Url(bytes) {
 }
 
 async function exchangeOuraToken(env, params) {
-  const basic = btoa(`${env.OURA_CLIENT_ID}:${env.OURA_CLIENT_SECRET}`);
+  const clientId = String(env.OURA_CLIENT_ID || '').trim();
+  const clientSecret = String(env.OURA_CLIENT_SECRET || '').trim();
+  const basic = btoa(`${clientId}:${clientSecret}`);
   const response = await fetch(OURA_TOKEN_URL, {
     method: 'POST',
     headers: {
@@ -821,7 +823,12 @@ async function exchangeOuraToken(env, params) {
     body: new URLSearchParams(params).toString(),
     redirect: 'manual',
   });
-  if (!response.ok) return null;
+  if (!response.ok) {
+    const errBody = await response.json().catch(() => null);
+    const errCode = typeof errBody?.error === 'string' ? errBody.error : 'unknown';
+    console.error('oura_token_exchange_failed', { status: response.status, error: errCode });
+    return null;
+  }
   const data = await response.json().catch(() => null);
   return data && typeof data === 'object' ? data : null;
 }
