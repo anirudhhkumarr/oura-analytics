@@ -190,7 +190,7 @@ export function useDashboard() {
 
   const disconnect = useCallback(async () => {
     await logout();
-    clearCache();
+    await clearCache();
     setConnected(false);
     setDashboard(null);
     setNotice({ message: 'Disconnected and cleared session data.', error: false });

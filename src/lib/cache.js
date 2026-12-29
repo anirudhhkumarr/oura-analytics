@@ -1,83 +1,66 @@
-import initSqlJs from 'sql.js';
-import wasmUrl from 'sql.js/dist/sql-wasm.wasm?url';
+/**
+ * Persistent IndexedDB cache for Oura collections (excluding personal_info).
+ * Replaces sql.js + localStorage to avoid the ~5 MB localStorage quota and
+ * eliminate the 688 KB WASM bundle / 'wasm-unsafe-eval' CSP exception.
+ */
 
-const DB_KEY = 'oura-analytics-sqlite';
-const SCHEMA_VERSION = 3;
+const DB_NAME = 'oura-analytics-cache';
+const DB_VERSION = 1;
+const ITEMS_STORE = 'items';
+const META_STORE = 'meta';
+const LEGACY_SQLITE_KEY = 'oura-analytics-sqlite';
 
 let dbPromise;
 
-function bytesToBase64(bytes) {
-  let binary = '';
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunk));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(value) {
-  const binary = atob(value);
-  const bytes = new Uint8Array(binary.length);
-  for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
-  return bytes;
-}
-
-function persist(db) {
-  try {
-    localStorage.setItem(DB_KEY, bytesToBase64(db.export()));
-  } catch {
-    /* quota / private mode — best-effort */
-  }
-}
-
-function migrate(db) {
-  db.run(`
-    CREATE TABLE IF NOT EXISTS meta (
-      key TEXT PRIMARY KEY,
-      value TEXT NOT NULL
-    )
-  `);
-  db.run(`
-    CREATE TABLE IF NOT EXISTS items (
-      collection TEXT NOT NULL,
-      id TEXT NOT NULL,
-      day TEXT,
-      payload TEXT NOT NULL,
-      PRIMARY KEY (collection, id)
-    )
-  `);
-  db.run('CREATE INDEX IF NOT EXISTS idx_items_collection_day ON items(collection, day)');
-
-  const versionRow = db.exec("SELECT value FROM meta WHERE key = 'schema_version'");
-  const version = Number(versionRow[0]?.values?.[0]?.[0] || 0);
-  if (version < SCHEMA_VERSION) {
-    // Drop legacy whole-dashboard blobs and any previously cached personal_info.
-    db.run('DROP TABLE IF EXISTS dashboard_cache');
-    db.run("DELETE FROM items WHERE collection = 'personal_info'");
-    db.run(
-      "INSERT INTO meta (key, value) VALUES ('schema_version', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-      [String(SCHEMA_VERSION)],
-    );
-    persist(db);
-  }
-}
-
-async function openDb() {
+function openDb() {
   if (!dbPromise) {
-    dbPromise = (async () => {
-      const SQL = await initSqlJs({ locateFile: () => wasmUrl });
-      let db;
+    dbPromise = new Promise((resolve, reject) => {
       try {
-        const saved = localStorage.getItem(DB_KEY);
-        db = saved ? new SQL.Database(base64ToBytes(saved)) : new SQL.Database();
+        // Free up legacy localStorage quota from older sql.js versions.
+        localStorage.removeItem(LEGACY_SQLITE_KEY);
       } catch {
-        db = new SQL.Database();
+        /* private mode / blocked storage */
       }
-      migrate(db);
-      return db;
-    })();
+
+      if (typeof indexedDB === 'undefined') {
+        reject(new Error('IndexedDB unavailable'));
+        return;
+      }
+
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(META_STORE)) {
+          db.createObjectStore(META_STORE, { keyPath: 'key' });
+        }
+        if (!db.objectStoreNames.contains(ITEMS_STORE)) {
+          const items = db.createObjectStore(ITEMS_STORE, { keyPath: ['collection', 'id'] });
+          items.createIndex('by_collection', 'collection', { unique: false });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        dbPromise = undefined;
+        reject(request.error);
+      };
+    });
   }
   return dbPromise;
+}
+
+function waitTx(tx) {
+  return new Promise((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function waitReq(req) {
+  return new Promise((resolve, reject) => {
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error);
+  });
 }
 
 export function itemDay(item) {
@@ -97,56 +80,41 @@ export function itemId(item, fallback = 'item') {
 }
 
 export async function upsertCollectionItems(collection, items) {
-  if (!Array.isArray(items) || !items.length) return;
+  if (!Array.isArray(items) || !items.length || collection === 'personal_info') return;
   try {
     const db = await openDb();
-    db.run('BEGIN');
-    try {
-      for (const [index, item] of items.entries()) {
-        db.run(
-          `INSERT INTO items (collection, id, day, payload)
-           VALUES (?, ?, ?, ?)
-           ON CONFLICT(collection, id) DO UPDATE SET
-             day = excluded.day,
-             payload = excluded.payload`,
-          [
-            collection,
-            itemId(item, String(index)),
-            itemDay(item),
-            JSON.stringify(item),
-          ],
-        );
-      }
-      db.run('COMMIT');
-    } catch (error) {
-      db.run('ROLLBACK');
-      throw error;
+    const tx = db.transaction(ITEMS_STORE, 'readwrite');
+    const store = tx.objectStore(ITEMS_STORE);
+    for (const [index, item] of items.entries()) {
+      store.put({
+        collection,
+        id: itemId(item, String(index)),
+        day: itemDay(item),
+        payload: item,
+      });
     }
-    persist(db);
+    await waitTx(tx);
   } catch {
-    /* best-effort */
+    /* quota / private mode — best-effort */
   }
 }
 
 export async function getCollectionItems(collection, { startDay = null, endDay = null } = {}) {
   try {
     const db = await openDb();
-    let sql = 'SELECT payload FROM items WHERE collection = ?';
-    const params = [collection];
-    if (startDay && endDay) {
-      sql += ' AND (day IS NULL OR (day >= ? AND day <= ?))';
-      params.push(startDay, endDay);
-    } else if (startDay) {
-      sql += ' AND (day IS NULL OR day >= ?)';
-      params.push(startDay);
-    } else if (endDay) {
-      sql += ' AND (day IS NULL OR day <= ?)';
-      params.push(endDay);
+    const tx = db.transaction(ITEMS_STORE, 'readonly');
+    const index = tx.objectStore(ITEMS_STORE).index('by_collection');
+    const records = await waitReq(index.getAll(collection));
+    const filtered = [];
+    for (const rec of records || []) {
+      const day = rec.day;
+      if (startDay && endDay && day && (day < startDay || day > endDay)) continue;
+      if (startDay && !endDay && day && day < startDay) continue;
+      if (!startDay && endDay && day && day > endDay) continue;
+      filtered.push(rec);
     }
-    sql += ' ORDER BY day ASC';
-    const result = db.exec(sql, params);
-    const rows = result[0]?.values || [];
-    return rows.map(([payload]) => JSON.parse(payload));
+    filtered.sort((a, b) => (a.day || '').localeCompare(b.day || ''));
+    return filtered.map((rec) => rec.payload);
   } catch {
     return [];
   }
@@ -155,8 +123,9 @@ export async function getCollectionItems(collection, { startDay = null, endDay =
 export async function getMeta(key) {
   try {
     const db = await openDb();
-    const result = db.exec('SELECT value FROM meta WHERE key = ?', [key]);
-    return result[0]?.values?.[0]?.[0] ?? null;
+    const tx = db.transaction(META_STORE, 'readonly');
+    const record = await waitReq(tx.objectStore(META_STORE).get(key));
+    return record?.value ?? null;
   } catch {
     return null;
   }
@@ -165,23 +134,28 @@ export async function getMeta(key) {
 export async function setMeta(key, value) {
   try {
     const db = await openDb();
-    db.run(
-      `INSERT INTO meta (key, value) VALUES (?, ?)
-       ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
-      [key, String(value)],
-    );
-    persist(db);
+    const tx = db.transaction(META_STORE, 'readwrite');
+    tx.objectStore(META_STORE).put({ key, value: String(value) });
+    await waitTx(tx);
   } catch {
     /* best-effort */
   }
 }
 
-export function clearCache() {
-  dbPromise = undefined;
+export async function clearCache() {
   try {
-    localStorage.removeItem(DB_KEY);
+    localStorage.removeItem(LEGACY_SQLITE_KEY);
   } catch {
     /* private mode / blocked storage */
+  }
+  try {
+    const db = await openDb();
+    const tx = db.transaction([ITEMS_STORE, META_STORE], 'readwrite');
+    tx.objectStore(ITEMS_STORE).clear();
+    tx.objectStore(META_STORE).clear();
+    await waitTx(tx);
+  } catch {
+    /* best-effort */
   }
 }
 
