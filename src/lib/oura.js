@@ -103,6 +103,17 @@ function rangeQuery(range, startDay, endDay) {
   return { start_date: startDay, end_date: endDay };
 }
 
+function chunkDateRange(startDay, endDay, chunkDays = 7) {
+  const chunks = [];
+  let cursor = startDay;
+  while (cursor <= endDay) {
+    const chunkEnd = addDays(cursor, chunkDays - 1);
+    chunks.push([cursor, chunkEnd < endDay ? chunkEnd : endDay]);
+    cursor = addDays(cursor, chunkDays);
+  }
+  return chunks;
+}
+
 function buildDashboard(raw) {
   const byDay = new Map();
   for (const [key, collection] of [
@@ -180,15 +191,29 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
   const errors = {};
   let fetchedAny = false;
   let authError = null;
-  const FETCH_CONCURRENCY = 5;
+  const CHUNKED_COLLECTIONS = new Set(['heartrate']);
+  const FETCH_CONCURRENCY = 6;
+  const chunkedTasks = [];
+  const otherTasks = [];
+
+  for (const { name, path, range } of COLLECTIONS) {
+    const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
+    if (CHUNKED_COLLECTIONS.has(name) && range === 'datetime') {
+      for (const [cStart, cEnd] of chunkDateRange(windowStart, endDay, 7)) {
+        chunkedTasks.push({ name, path, query: rangeQuery(range, cStart, cEnd) });
+      }
+    } else {
+      otherTasks.push({ name, path, query: rangeQuery(range, windowStart, endDay) });
+    }
+  }
+  const tasks = [...chunkedTasks, ...otherTasks];
+
   let nextIndex = 0;
 
   async function worker() {
-    while (nextIndex < COLLECTIONS.length && !authError) {
-      const { name, path, range } = COLLECTIONS[nextIndex];
+    while (nextIndex < tasks.length && !authError) {
+      const { name, path, query } = tasks[nextIndex];
       nextIndex += 1;
-      const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
-      const query = rangeQuery(range, windowStart, endDay);
       try {
         const page = await oura(path, query);
         await upsertCollectionItems(name, page.data || []);
@@ -203,7 +228,7 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
     }
   }
 
-  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, COLLECTIONS.length) }, () => worker()));
+  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, tasks.length) }, () => worker()));
   if (authError) throw authError;
 
   if (!fetchedAny && Object.keys(errors).length) {
