@@ -83,6 +83,38 @@ export const METRIC_DEFS = {
 export const DEFAULT_TS = ['sleep_score', 'readiness_score', 'activity_score', 'steps', 'average_hrv'];
 export const DEFAULT_CLUSTER = ['sleep_score', 'readiness_score', 'activity_score', 'steps'];
 
+export const CORE_METRICS = [
+  'sleep_score',
+  'readiness_score',
+  'activity_score',
+  'average_hrv',
+  'lowest_heart_rate',
+  'total_sleep_hours',
+  'deep_sleep_hours',
+  'rem_sleep_hours',
+  'sleep_efficiency',
+  'steps',
+  'active_calories',
+  'stress_high',
+  'recovery_high',
+  'temperature_deviation',
+  'spo2',
+];
+
+const CORE_METRIC_SET = new Set(CORE_METRICS);
+
+/** Split available metrics into primary core items (plus active selections) and optional extras. */
+export function partitionMetrics(available, selected = []) {
+  const selectedSet = new Set(selected);
+  const core = [];
+  const extra = [];
+  for (const key of available) {
+    if (CORE_METRIC_SET.has(key) || selectedSet.has(key)) core.push(key);
+    else extra.push(key);
+  }
+  return { core, extra };
+}
+
 export function metricLabel(key) {
   return METRIC_DEFS[key]?.label || key;
 }
