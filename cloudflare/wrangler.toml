@@ -13,11 +13,9 @@ not_found_handling = "single-page-application"
 run_worker_first = ["/auth/*", "/api/*", "/webhook", "/webhook/*", "/sync-status"]
 
 # Required for OAuth transactions, server-side sessions, and webhook replay protection:
-# Create with: npx wrangler kv namespace create SYNC
-# Then uncomment below, paste the real namespace id, and redeploy.
-# [[kv_namespaces]]
-# binding = "SYNC"
-# id = "REPLACE_WITH_KV_NAMESPACE_ID"
+[[kv_namespaces]]
+binding = "SYNC"
+id = "434615ec8c3140959db9a6b76a9430bc"
 
 # Optional multi-isolate rate limiting binding (in addition to per-isolate fallback):
 # [[ratelimits]]
