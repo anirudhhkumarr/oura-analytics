@@ -13,7 +13,9 @@ if (!globalThis.crypto) {
   globalThis.crypto = webcrypto;
 }
 
-const ORIGIN = 'https://oura-analytics-proxy.anirudhkumar.workers.dev';
+const WORKER_ORIGIN = 'https://oura-analytics-proxy.anirudhkumar.workers.dev';
+const FRONTEND_ORIGIN = 'https://anirudhhkumarr.github.io';
+const FRONTEND_URL = `${FRONTEND_ORIGIN}/oura-analytics/`;
 const CLIENT_ID = 'client-id-123';
 const CLIENT_SECRET = 'client-secret-xyz';
 const VERIFY_TOKEN = 'verify-token-abc';
@@ -41,8 +43,9 @@ function makeEnv(overrides = {}) {
     OURA_CLIENT_SECRET: CLIENT_SECRET,
     OURA_WEBHOOK_VERIFICATION_TOKEN: VERIFY_TOKEN,
     WEBHOOK_SETUP_SECRET: SETUP_SECRET,
-    PUBLIC_WORKER_ORIGIN: ORIGIN,
-    ALLOWED_ORIGINS: ORIGIN,
+    PUBLIC_WORKER_ORIGIN: WORKER_ORIGIN,
+    FRONTEND_ORIGIN: FRONTEND_URL,
+    ALLOWED_ORIGINS: FRONTEND_ORIGIN,
     SYNC: createMemoryKv(),
     ...overrides,
   };
@@ -98,10 +101,10 @@ describe('oura-proxy security hardening', () => {
     assert.ok(ALLOWED_COLLECTIONS.has('daily_sleep'));
   });
 
-  it('completes OAuth Authorization Code + PKCE flow with HttpOnly SameSite=Lax cookie', async () => {
+  it('completes OAuth Authorization Code + PKCE flow with single-use handoff to GitHub Pages', async () => {
     const env = makeEnv();
     const loginRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
+      new Request(`${WORKER_ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
       env,
     );
     assert.equal(loginRes.status, 302);
@@ -141,7 +144,7 @@ describe('oura-proxy security hardening', () => {
     };
 
     const callbackRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/callback?code=abc123&state=${encodeURIComponent(state)}`, {
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=abc123&state=${encodeURIComponent(state)}`, {
         headers: {
           Cookie: `__Host-oura_oauth_state=${state}`,
           'CF-Connecting-IP': nextIp(),
@@ -150,21 +153,18 @@ describe('oura-proxy security hardening', () => {
       env,
     );
     assert.equal(callbackRes.status, 302);
-    assert.equal(callbackRes.headers.get('Location'), `${ORIGIN}/`);
+    const redirectBack = new URL(callbackRes.headers.get('Location'));
+    assert.equal(`${redirectBack.origin}${redirectBack.pathname}`, FRONTEND_URL);
+    const handoffCode = new URLSearchParams(redirectBack.hash.slice(1)).get('handoff');
+    assert.ok(handoffCode);
+    assert.ok(!redirectBack.href.includes('oura-access-secret'));
     assert.match(tokenAuthHeader, /^Basic /);
     assert.match(tokenRequestBody, /grant_type=authorization_code/);
     assert.match(tokenRequestBody, /code_verifier=/);
 
-    const sessionCookie = extractCookie(callbackRes, '__Host-oura_session');
-    assert.ok(sessionCookie?.value);
-    assert.ok(!sessionCookie.value.includes('oura-access-secret'));
-    assert.match(sessionCookie.header, /HttpOnly/i);
-    assert.match(sessionCookie.header, /Secure/i);
-    assert.match(sessionCookie.header, /SameSite=Lax/i);
-
     // Replaying the same OAuth state must fail because the KV tx was deleted.
     const replayRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/callback?code=abc123&state=${encodeURIComponent(state)}`, {
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=abc123&state=${encodeURIComponent(state)}`, {
         headers: {
           Cookie: `__Host-oura_oauth_state=${state}`,
           'CF-Connecting-IP': nextIp(),
@@ -175,10 +175,46 @@ describe('oura-proxy security hardening', () => {
     assert.equal(replayRes.status, 302);
     assert.equal(new URL(replayRes.headers.get('Location')).searchParams.get('auth_error'), 'state');
 
+    // Exchange single-use handoff code from allowed GitHub Pages origin.
+    const badOriginExchange = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: 'https://evil.example', 'Content-Type': 'application/json' },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    assert.equal(badOriginExchange.status, 403);
+
+    const exchangeRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: FRONTEND_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': nextIp() },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    assert.equal(exchangeRes.status, 200);
+    assert.equal(exchangeRes.headers.get('Access-Control-Allow-Origin'), FRONTEND_ORIGIN);
+    const exchangeBody = await exchangeRes.json();
+    assert.ok(exchangeBody.session_token);
+    assert.ok(!exchangeBody.session_token.includes('oura-access-secret'));
+
+    // Replaying handoff code must fail (single-use).
+    const handoffReplay = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: FRONTEND_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': nextIp() },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    assert.equal(handoffReplay.status, 401);
+
     // /auth/session returns only auth status, never Oura tokens.
     const sessionRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/session`, {
-        headers: { Cookie: `__Host-oura_session=${sessionCookie.value}` },
+      new Request(`${WORKER_ORIGIN}/auth/session`, {
+        headers: { Origin: FRONTEND_ORIGIN, 'X-Session-Token': exchangeBody.session_token },
       }),
       env,
     );
@@ -192,7 +228,7 @@ describe('oura-proxy security hardening', () => {
   it('rejects OAuth callback when state or cookie is missing or mismatched', async () => {
     const env = makeEnv();
     const res = await handleRequest(
-      new Request(`${ORIGIN}/auth/callback?code=abc123`, {
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=abc123`, {
         headers: { 'CF-Connecting-IP': nextIp() },
       }),
       env,
@@ -206,7 +242,7 @@ describe('oura-proxy security hardening', () => {
 
     // Even with a Bearer token, callers without an app session get 401.
     const unauth = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep?start_date=2026-12-01&end_date=2026-12-28`, {
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep?start_date=2026-12-01&end_date=2026-12-28`, {
         headers: { Authorization: 'Bearer stolen-token' },
       }),
       env,
@@ -214,34 +250,34 @@ describe('oura-proxy security hardening', () => {
     assert.equal(unauth.status, 401);
 
     // Legacy open-proxy paths are rejected.
-    const legacy = await handleRequest(new Request(`${ORIGIN}/v2/usercollection/daily_sleep`), env);
+    const legacy = await handleRequest(new Request(`${WORKER_ORIGIN}/v2/usercollection/daily_sleep`), env);
     assert.equal(legacy.status, 404);
 
     // personal_info is explicitly blocked.
-    const personal = await handleRequest(new Request(`${ORIGIN}/api/v2/usercollection/personal_info`), env);
+    const personal = await handleRequest(new Request(`${WORKER_ORIGIN}/api/v2/usercollection/personal_info`), env);
     assert.equal(personal.status, 403);
 
     // Non-GET blocked.
     const post = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep`, { method: 'POST' }),
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep`, { method: 'POST' }),
       env,
     );
     assert.equal(post.status, 405);
 
     // Bad query parameter rejected.
     const badQuery = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep?foo=bar`),
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep?foo=bar`),
       env,
     );
     assert.equal(badQuery.status, 400);
 
     // /sync-status requires session.
-    const syncUnauth = await handleRequest(new Request(`${ORIGIN}/sync-status`), env);
+    const syncUnauth = await handleRequest(new Request(`${WORKER_ORIGIN}/sync-status`), env);
     assert.equal(syncUnauth.status, 401);
 
-    // Create a valid session via login + callback flow to test redirect refusal and header stripping.
+    // Create a valid session via login + callback + handoff exchange.
     const loginRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
+      new Request(`${WORKER_ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
       env,
     );
     const state = new URL(loginRes.headers.get('Location')).searchParams.get('state');
@@ -250,12 +286,21 @@ describe('oura-proxy security hardening', () => {
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
     const cbRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/callback?code=c&state=${state}`, {
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=c&state=${state}`, {
         headers: { Cookie: `__Host-oura_oauth_state=${state}`, 'CF-Connecting-IP': nextIp() },
       }),
       env,
     );
-    const sessionId = extractCookie(cbRes, '__Host-oura_session').value;
+    const handoffCode = new URLSearchParams(new URL(cbRes.headers.get('Location')).hash.slice(1)).get('handoff');
+    const exRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: FRONTEND_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': nextIp() },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    const sessionToken = (await exRes.json()).session_token;
 
     let seenHeaders;
     globalThis.fetch = async (_url, init) => {
@@ -263,9 +308,10 @@ describe('oura-proxy security hardening', () => {
       return new Response(null, { status: 302, headers: { Location: 'https://evil.example' } });
     };
     const redirectRes = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep?start_date=2026-12-01&end_date=2026-12-28`, {
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep?start_date=2026-12-01&end_date=2026-12-28`, {
         headers: {
-          Cookie: `__Host-oura_session=${sessionId}`,
+          Origin: FRONTEND_ORIGIN,
+          'X-Session-Token': sessionToken,
           Authorization: 'Bearer attacker-token',
           'X-Forwarded-For': '1.2.3.4',
         },
@@ -281,7 +327,7 @@ describe('oura-proxy security hardening', () => {
   it('refreshes single-use Oura refresh tokens and persists the rotated token', async () => {
     const env = makeEnv();
     const loginRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
+      new Request(`${WORKER_ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
       env,
     );
     const state = new URL(loginRes.headers.get('Location')).searchParams.get('state');
@@ -290,12 +336,21 @@ describe('oura-proxy security hardening', () => {
       { status: 200, headers: { 'Content-Type': 'application/json' } },
     );
     const cbRes = await handleRequest(
-      new Request(`${ORIGIN}/auth/callback?code=c&state=${state}`, {
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=c&state=${state}`, {
         headers: { Cookie: `__Host-oura_oauth_state=${state}`, 'CF-Connecting-IP': nextIp() },
       }),
       env,
     );
-    const sessionId = extractCookie(cbRes, '__Host-oura_session').value;
+    const handoffCode = new URLSearchParams(new URL(cbRes.headers.get('Location')).hash.slice(1)).get('handoff');
+    const exRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: FRONTEND_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': nextIp() },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    const sessionToken = (await exRes.json()).session_token;
 
     const calls = [];
     globalThis.fetch = async (url, init) => {
@@ -315,8 +370,8 @@ describe('oura-proxy security hardening', () => {
     };
 
     const apiRes = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep`, {
-        headers: { Cookie: `__Host-oura_session=${sessionId}` },
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep`, {
+        headers: { Origin: FRONTEND_ORIGIN, 'X-Session-Token': sessionToken },
       }),
       env,
     );
@@ -331,27 +386,25 @@ describe('oura-proxy security hardening', () => {
   it('fails closed on webhooks, enforces timestamp freshness, signature, size limit, and replay dedupe', async () => {
     const missingEnv = makeEnv({ OURA_CLIENT_SECRET: '' });
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook?verification_token=${VERIFY_TOKEN}&challenge=ch1`), missingEnv)).status,
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook?verification_token=${VERIFY_TOKEN}&challenge=ch1`), missingEnv)).status,
       503,
     );
 
     const env = makeEnv();
-    // GET handshake checks verification_token.
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook?verification_token=wrong&challenge=ch1`), env)).status,
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook?verification_token=wrong&challenge=ch1`), env)).status,
       401,
     );
     const okHandshake = await handleRequest(
-      new Request(`${ORIGIN}/webhook?verification_token=${VERIFY_TOKEN}&challenge=ch_123`),
+      new Request(`${WORKER_ORIGIN}/webhook?verification_token=${VERIFY_TOKEN}&challenge=ch_123`),
       env,
     );
     assert.equal(okHandshake.status, 200);
     assert.deepEqual(await okHandshake.json(), { challenge: 'ch_123' });
 
-    // Oversized body rejected with 413.
     const bigBody = JSON.stringify({ data: 'x'.repeat(70_000) });
     const bigRes = await handleRequest(
-      new Request(`${ORIGIN}/webhook`, {
+      new Request(`${WORKER_ORIGIN}/webhook`, {
         method: 'POST',
         body: bigBody,
         headers: { 'CF-Connecting-IP': nextIp() },
@@ -360,7 +413,6 @@ describe('oura-proxy security hardening', () => {
     );
     assert.equal(bigRes.status, 413);
 
-    // Stale timestamp rejected.
     const body = JSON.stringify({
       event_type: 'create',
       data_type: 'daily_sleep',
@@ -371,7 +423,7 @@ describe('oura-proxy security hardening', () => {
     const staleTs = String(Math.floor(Date.now() / 1000) - 7200);
     const staleSig = await signWebhook(CLIENT_SECRET, staleTs, body);
     const staleRes = await handleRequest(
-      new Request(`${ORIGIN}/webhook`, {
+      new Request(`${WORKER_ORIGIN}/webhook`, {
         method: 'POST',
         body,
         headers: {
@@ -384,11 +436,10 @@ describe('oura-proxy security hardening', () => {
     );
     assert.equal(staleRes.status, 401);
 
-    // Valid delivery accepted and stores only last_event_at (no raw event payload).
     const nowTs = String(Math.floor(Date.now() / 1000));
     const sig = await signWebhook(CLIENT_SECRET, nowTs, body);
     const firstRes = await handleRequest(
-      new Request(`${ORIGIN}/webhook`, {
+      new Request(`${WORKER_ORIGIN}/webhook`, {
         method: 'POST',
         body,
         headers: {
@@ -400,14 +451,12 @@ describe('oura-proxy security hardening', () => {
       env,
     );
     assert.equal(firstRes.status, 200);
-    const firstEventAt = env.SYNC.store.get('last_event_at');
-    assert.ok(firstEventAt);
+    assert.ok(env.SYNC.store.get('last_event_at'));
     assert.equal(env.SYNC.store.has('last_event'), false);
 
-    // Replay returns 200 idempotently without updating last_event_at.
     env.SYNC.store.set('last_event_at', '1000');
     const replayRes = await handleRequest(
-      new Request(`${ORIGIN}/webhook`, {
+      new Request(`${WORKER_ORIGIN}/webhook`, {
         method: 'POST',
         body,
         headers: {
@@ -420,26 +469,24 @@ describe('oura-proxy security hardening', () => {
     );
     assert.equal(replayRes.status, 200);
     assert.equal(env.SYNC.store.get('last_event_at'), '1000');
-
-    // No CORS header on webhook.
     assert.equal(firstRes.headers.get('Access-Control-Allow-Origin'), null);
   });
 
   it('protects /webhook/setup with a dedicated secret and rejects browser origins', async () => {
     const env = makeEnv();
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook/setup`, { method: 'GET' }), env)).status,
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook/setup`, { method: 'GET' }), env)).status,
       405,
     );
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook/setup`, {
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook/setup`, {
         method: 'POST',
-        headers: { Origin: ORIGIN, 'CF-Connecting-IP': nextIp() },
+        headers: { Origin: FRONTEND_ORIGIN, 'CF-Connecting-IP': nextIp() },
       }), env)).status,
       403,
     );
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook/setup`, {
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook/setup`, {
         method: 'POST',
         headers: { 'CF-Connecting-IP': nextIp() },
       }), env)).status,
@@ -448,7 +495,7 @@ describe('oura-proxy security hardening', () => {
 
     const noSecretEnv = makeEnv({ WEBHOOK_SETUP_SECRET: '' });
     assert.equal(
-      (await handleRequest(new Request(`${ORIGIN}/webhook/setup`, {
+      (await handleRequest(new Request(`${WORKER_ORIGIN}/webhook/setup`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${SETUP_SECRET}`, 'CF-Connecting-IP': nextIp() },
       }), noSecretEnv)).status,
@@ -458,7 +505,7 @@ describe('oura-proxy security hardening', () => {
     globalThis.fetch = async (url, init) => {
       assert.equal(url, 'https://api.ouraring.com/v2/webhook/subscription');
       const payload = JSON.parse(init.body);
-      assert.equal(payload.callback_url, `${ORIGIN}/webhook`);
+      assert.equal(payload.callback_url, `${WORKER_ORIGIN}/webhook`);
       return new Response(JSON.stringify({ secret_detail: 'should-not-leak' }), { status: 400 });
     };
     const res = await handleRequest(
@@ -475,10 +522,10 @@ describe('oura-proxy security hardening', () => {
     assert.equal(data.errors[0].body, undefined);
   });
 
-  it('enforces strict CORS allowlist and security headers', async () => {
+  it('enforces strict CORS allowlist limited to GitHub Pages and security headers', async () => {
     const env = makeEnv();
     const badPreflight = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep`, {
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep`, {
         method: 'OPTIONS',
         headers: { Origin: 'https://evil.example' },
       }),
@@ -488,26 +535,24 @@ describe('oura-proxy security hardening', () => {
     assert.equal(badPreflight.headers.get('Access-Control-Allow-Origin'), null);
 
     const okPreflight = await handleRequest(
-      new Request(`${ORIGIN}/api/v2/usercollection/daily_sleep`, {
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/daily_sleep`, {
         method: 'OPTIONS',
-        headers: { Origin: ORIGIN },
+        headers: { Origin: FRONTEND_ORIGIN },
       }),
       env,
     );
     assert.equal(okPreflight.status, 204);
-    assert.equal(okPreflight.headers.get('Access-Control-Allow-Origin'), ORIGIN);
-    assert.equal(okPreflight.headers.get('Access-Control-Allow-Credentials'), 'true');
+    assert.equal(okPreflight.headers.get('Access-Control-Allow-Origin'), FRONTEND_ORIGIN);
+    assert.match(okPreflight.headers.get('Access-Control-Allow-Headers') || '', /X-Session-Token/);
     assert.equal(okPreflight.headers.get('Vary'), 'Origin');
 
     // Logout rejects missing Origin (CSRF protection).
     const badLogout = await handleRequest(
-      new Request(`${ORIGIN}/auth/logout`, { method: 'POST' }),
+      new Request(`${WORKER_ORIGIN}/auth/logout`, { method: 'POST' }),
       env,
     );
     assert.equal(badLogout.status, 403);
 
-    // Security headers are attached.
-    assert.match(okPreflight.headers.get('Content-Security-Policy') || '', /frame-ancestors 'none'/);
     assert.equal(okPreflight.headers.get('X-Content-Type-Options'), 'nosniff');
     assert.equal(okPreflight.headers.get('X-Frame-Options'), 'DENY');
     assert.equal(okPreflight.headers.get('Referrer-Policy'), 'no-referrer');

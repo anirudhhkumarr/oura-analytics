@@ -1,5 +1,6 @@
 import { OURA_API_BASE } from './config.js';
 
+const SESSION_KEY = 'oura-analytics-session';
 const LEGACY_STORAGE_KEYS = [
   'oura-analytics-tokens',
   'oura-analytics-sqlite',
@@ -16,21 +17,37 @@ const AUTH_ERROR_MESSAGES = {
 };
 
 export function getApiBase() {
+  if (import.meta.env.DEV) return '';
   return OURA_API_BASE;
 }
 
-export function fetchCredentialsMode() {
-  if (!OURA_API_BASE) return 'same-origin';
+export function getSessionToken() {
   try {
-    return new URL(OURA_API_BASE, location.origin).origin === location.origin
-      ? 'same-origin'
-      : 'include';
+    return sessionStorage.getItem(SESSION_KEY) || '';
   } catch {
-    return 'same-origin';
+    return '';
   }
 }
 
-/** Remove legacy tokens and cached SQLite blobs left by older app versions. */
+function saveSessionToken(token) {
+  try {
+    if (token) sessionStorage.setItem(SESSION_KEY, token);
+    else sessionStorage.removeItem(SESSION_KEY);
+  } catch {
+    /* private mode / blocked storage */
+  }
+}
+
+export function clearSession() {
+  saveSessionToken('');
+}
+
+export function authHeaders() {
+  const token = getSessionToken();
+  return token ? { 'X-Session-Token': token } : {};
+}
+
+/** Remove legacy Oura tokens and cached SQLite blobs left by older app versions. */
 export function purgeLegacyStorage() {
   try {
     for (const key of LEGACY_STORAGE_KEYS) localStorage.removeItem(key);
@@ -44,17 +61,22 @@ export function purgeLegacyStorage() {
   }
 }
 
-/** Check whether the Worker holds a valid HttpOnly session cookie. */
+/** Check whether the Worker holds a valid session for the opaque session token. */
 export async function checkSession() {
+  const token = getSessionToken();
+  if (!token) return false;
   try {
     const response = await fetch(`${getApiBase()}/auth/session`, {
       method: 'GET',
-      credentials: fetchCredentialsMode(),
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...authHeaders() },
     });
     if (!response.ok) return false;
     const data = await response.json();
-    return Boolean(data?.authenticated);
+    if (!data?.authenticated) {
+      clearSession();
+      return false;
+    }
+    return true;
   } catch {
     return false;
   }
@@ -67,27 +89,65 @@ export function startOuraLogin() {
 
 /** Revoke the server-side session and Oura token via the Worker. */
 export async function logout() {
+  const token = getSessionToken();
+  clearSession();
+  if (!token) return;
   try {
     await fetch(`${getApiBase()}/auth/logout`, {
       method: 'POST',
-      credentials: fetchCredentialsMode(),
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', 'X-Session-Token': token },
     });
   } catch {
-    /* best-effort remote logout; local memory state is cleared regardless */
+    /* best-effort remote logout; local state is already cleared */
   }
 }
 
-/** Surface safe, allowlisted auth error messages returned by /auth/callback. */
-export function consumeAuthRedirect() {
+/**
+ * Consume either `?auth_error=...` or `#handoff=...` after Oura/Worker redirects back.
+ * Exchanges the single-use handoff code for an opaque app session token (never Oura tokens).
+ */
+export async function consumeAuthRedirect() {
   const url = new URL(location.href);
   const errorCode = url.searchParams.get('auth_error');
-  if (!errorCode) return null;
+  const hash = url.hash.startsWith('#') ? url.hash.slice(1) : url.hash;
+  const hashParams = new URLSearchParams(hash);
+  const handoff = hashParams.get('handoff');
+
+  if (!errorCode && !handoff) return null;
 
   url.searchParams.delete('auth_error');
+  hashParams.delete('handoff');
   const nextSearch = url.searchParams.toString();
-  history.replaceState(null, '', `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${url.hash}`);
+  const nextHash = hashParams.toString();
+  history.replaceState(
+    null,
+    '',
+    `${url.pathname}${nextSearch ? `?${nextSearch}` : ''}${nextHash ? `#${nextHash}` : ''}`,
+  );
 
-  const message = AUTH_ERROR_MESSAGES[errorCode] || AUTH_ERROR_MESSAGES.failed;
-  return { message, error: true };
+  if (errorCode) {
+    return {
+      message: AUTH_ERROR_MESSAGES[errorCode] || AUTH_ERROR_MESSAGES.failed,
+      error: true,
+    };
+  }
+
+  try {
+    const response = await fetch(`${getApiBase()}/auth/exchange`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ code: handoff }),
+    });
+    if (!response.ok) {
+      return { message: AUTH_ERROR_MESSAGES.exchange, error: true };
+    }
+    const data = await response.json();
+    if (!data?.session_token) {
+      return { message: AUTH_ERROR_MESSAGES.exchange, error: true };
+    }
+    saveSessionToken(data.session_token);
+    return { message: 'Connected. Loading your data…', error: false };
+  } catch {
+    return { message: AUTH_ERROR_MESSAGES.exchange, error: true };
+  }
 }

@@ -15,8 +15,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  build:
+  deploy:
     runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v5
       - name: Set up Node 24
@@ -30,25 +33,24 @@ jobs:
         run: npm run lint -- --max-warnings 0
       - name: Test worker
         run: node --test cloudflare/oura-proxy.test.js
-      - name: Build SPA (same-origin for Worker Static Assets)
+      - name: Build
         run: npm run build
         env:
-          VITE_OURA_API_BASE: ""
-      - uses: actions/upload-artifact@v4
+          VITE_OURA_API_BASE: https://oura-analytics-proxy.anirudhkumar.workers.dev
+      - uses: actions/configure-pages@v5
         with:
-          name: dist
+          enablement: true
+      - uses: actions/upload-pages-artifact@v3
+        with:
           path: dist
-          retention-days: 1
+      - id: deployment
+        uses: actions/deploy-pages@v4
 
   deploy-worker:
     runs-on: ubuntu-latest
-    needs: build
+    needs: deploy
     steps:
       - uses: actions/checkout@v5
-      - uses: actions/download-artifact@v4
-        with:
-          name: dist
-          path: dist
       - name: Deploy Cloudflare Worker
         uses: cloudflare/wrangler-action@v3
         with:
@@ -57,37 +59,3 @@ jobs:
           wranglerVersion: '4.129.0'
           workingDirectory: 'cloudflare'
           command: deploy -c wrangler.toml
-
-  deploy-pages-redirect:
-    runs-on: ubuntu-latest
-    needs: deploy-worker
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Generate redirect page
-        run: |
-          mkdir -p pages-redirect
-          cat <<'EOF' > pages-redirect/index.html
-          <!doctype html>
-          <html lang="en">
-            <head>
-              <meta charset="UTF-8" />
-              <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'" />
-              <meta http-equiv="refresh" content="0; url=https://oura-analytics-proxy.anirudhkumar.workers.dev/" />
-              <meta name="referrer" content="no-referrer" />
-              <title>Oura Analytics Moved</title>
-            </head>
-            <body style="font-family: system-ui, sans-serif; padding: 2rem;">
-              <p>Oura Analytics is now hosted at <a href="https://oura-analytics-proxy.anirudhkumar.workers.dev/">oura-analytics-proxy.anirudhkumar.workers.dev</a> for same-origin session security.</p>
-            </body>
-          </html>
-          EOF
-      - uses: actions/configure-pages@v5
-        with:
-          enablement: true
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: pages-redirect
-      - id: deployment
-        uses: actions/deploy-pages@v4

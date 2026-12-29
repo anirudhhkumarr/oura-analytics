@@ -4,13 +4,8 @@ compatibility_date = "2026-07-27"
 
 [vars]
 PUBLIC_WORKER_ORIGIN = "https://oura-analytics-proxy.anirudhkumar.workers.dev"
-ALLOWED_ORIGINS = "https://oura-analytics-proxy.anirudhkumar.workers.dev"
-
-[assets]
-directory = "../dist"
-binding = "ASSETS"
-not_found_handling = "single-page-application"
-run_worker_first = ["/auth/*", "/api/*", "/webhook", "/webhook/*", "/sync-status"]
+FRONTEND_ORIGIN = "https://anirudhhkumarr.github.io/oura-analytics/"
+ALLOWED_ORIGINS = "https://anirudhhkumarr.github.io"
 
 # Required for OAuth transactions, server-side sessions, and webhook replay protection:
 [[kv_namespaces]]

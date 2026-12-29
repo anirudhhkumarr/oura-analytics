@@ -1,4 +1,4 @@
-import { fetchCredentialsMode, getApiBase } from './auth.js';
+import { authHeaders, getApiBase } from './auth.js';
 import {
   getCollectionItems,
   getMeta,
@@ -44,7 +44,6 @@ const CACHE_COLLECTIONS = COLLECTIONS.map((c) => c.name);
 
 async function oura(path, query = {}) {
   const apiRoot = getApiBase();
-  const credentials = fetchCredentialsMode();
   const data = [];
   let nextToken;
   do {
@@ -55,8 +54,7 @@ async function oura(path, query = {}) {
     try {
       response = await fetch(url, {
         method: 'GET',
-        credentials,
-        headers: { Accept: 'application/json' },
+        headers: { Accept: 'application/json', ...authHeaders() },
       });
     } catch {
       throw new Error('Could not reach the Oura proxy. Please try again shortly.');
@@ -223,8 +221,7 @@ export async function hasRemoteSyncUpdate(lastFetchAt) {
   try {
     const response = await fetch(`${getApiBase()}/sync-status`, {
       method: 'GET',
-      credentials: fetchCredentialsMode(),
-      headers: { Accept: 'application/json' },
+      headers: { Accept: 'application/json', ...authHeaders() },
     });
     if (!response.ok) return false;
     const body = await response.json();

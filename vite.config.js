@@ -3,7 +3,8 @@ import react from '@vitejs/plugin-react';
 
 export default defineConfig({
   plugins: [react()],
-  base: '/',
+  // Relative base works for GitHub project Pages.
+  base: './',
   build: {
     outDir: 'dist',
     emptyOutDir: true,

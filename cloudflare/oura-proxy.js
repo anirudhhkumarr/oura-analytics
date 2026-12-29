@@ -1,6 +1,7 @@
 /**
- * Cloudflare Worker: Hardened Oura Analytics BFF, API proxy, webhook receiver,
- * and static asset host.
+ * Cloudflare Worker: Hardened Oura Analytics BFF, API proxy, and webhook receiver.
+ *
+ * Frontend stays hosted on GitHub Pages (`https://anirudhhkumarr.github.io/oura-analytics/`).
  *
  * Required secrets (`npx wrangler secret put <NAME>`):
  *   - OURA_CLIENT_ID
@@ -11,13 +12,14 @@
  * Required bindings / vars (cloudflare/wrangler.toml):
  *   - KV namespace binding: SYNC
  *   - PUBLIC_WORKER_ORIGIN (e.g. https://oura-analytics-proxy.anirudhkumar.workers.dev)
+ *   - FRONTEND_ORIGIN (e.g. https://anirudhhkumarr.github.io/oura-analytics/)
  *   - ALLOWED_ORIGINS (comma-separated exact origins)
  *   - Optional rate limiter binding: RATE_LIMITER
  *
  * Security design:
  *   - Authorization Code + PKCE (S256) flow handled entirely on the Worker.
  *   - Oura access/refresh tokens stay exclusively in KV; the browser receives
- *     only an opaque HttpOnly, Secure, SameSite=Lax session cookie.
+ *     only a short-lived opaque app session token via a single-use handoff code.
  *   - Caller-supplied Authorization headers are never trusted or forwarded.
  *   - Least-privilege scopes: `email` and `personal` are intentionally excluded.
  */
@@ -93,7 +95,9 @@ const SAFE_DATA_TYPE_RE = /^[A-Za-z0-9_]{1,64}$/;
 const SAFE_NEXT_TOKEN_RE = /^[\x21-\x7E]{1,512}$/;
 
 const MAX_WEBHOOK_BYTES = 64 * 1024;
+const MAX_EXCHANGE_BYTES = 2 * 1024;
 const OAUTH_TX_TTL_SECONDS = 600;
+const HANDOFF_TTL_SECONDS = 60;
 const DEFAULT_SESSION_TTL_SECONDS = 60 * 60 * 24;
 const DEFAULT_WEBHOOK_MAX_AGE_SECONDS = 60 * 60;
 const WEBHOOK_FUTURE_SKEW_MS = 5 * 60 * 1000;
@@ -101,28 +105,13 @@ const MIN_DEDUPE_TTL_SECONDS = 60 * 60 * 24;
 const TOKEN_REFRESH_SKEW_MS = 60 * 1000;
 const MAX_RATE_BUCKETS = 2048;
 
-const CSP_POLICY = [
-  "default-src 'self'",
-  "script-src 'self'",
-  "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-  "font-src https://fonts.gstatic.com",
-  "img-src 'self' data:",
-  "connect-src 'self'",
-  "object-src 'none'",
-  "base-uri 'self'",
-  "form-action 'self' https://cloud.ouraring.com",
-  "frame-ancestors 'none'",
-].join('; ');
-
 const BASE_SECURITY_HEADERS = {
-  'Content-Security-Policy': CSP_POLICY,
   'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'X-Frame-Options': 'DENY',
   'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
-  'Cross-Origin-Opener-Policy': 'same-origin',
-  'Cross-Origin-Resource-Policy': 'same-origin',
+  'Cross-Origin-Resource-Policy': 'cross-origin',
 };
 
 const isolateBuckets = new Map();
@@ -157,16 +146,20 @@ export async function handleRequest(request, env = {}) {
     return handleAuthCallback(request, env, url);
   }
 
+  if (pathname === '/auth/exchange') {
+    return handleAuthExchange(request, env);
+  }
+
   if (pathname === '/auth/session') {
-    return handleAuthSession(request, env, url);
+    return handleAuthSession(request, env);
   }
 
   if (pathname === '/auth/logout') {
-    return handleAuthLogout(request, env, url);
+    return handleAuthLogout(request, env);
   }
 
   if (pathname === '/sync-status') {
-    return handleSyncStatus(request, env, url);
+    return handleSyncStatus(request, env);
   }
 
   if (pathname.startsWith('/api/')) {
@@ -178,16 +171,11 @@ export async function handleRequest(request, env = {}) {
     return jsonResponse({ error: 'Not found.' }, 404, request, env);
   }
 
-  if (env.ASSETS) {
-    const assetResponse = await env.ASSETS.fetch(request);
-    return applySecurityHeaders(assetResponse);
-  }
-
   return jsonResponse({ error: 'Not found.' }, 404, request, env);
 }
 
 /* -------------------------------------------------------------------------- */
-/* Auth: OAuth2 Authorization Code + PKCE (BFF session cookies)               */
+/* Auth: OAuth2 Authorization Code + PKCE (BFF + one-time handoff)            */
 /* -------------------------------------------------------------------------- */
 
 async function handleAuthLogin(request, env, url) {
@@ -219,7 +207,7 @@ async function handleAuthLogin(request, env, url) {
   const authUrl = new URL(OURA_AUTHORIZE_URL);
   authUrl.search = new URLSearchParams({
     response_type: 'code',
-    client_id: env.OURA_CLIENT_ID,
+    client_id: String(env.OURA_CLIENT_ID).trim(),
     redirect_uri: redirectUri,
     scope: OAUTH_SCOPE,
     state,
@@ -246,7 +234,8 @@ async function handleAuthCallback(request, env, url) {
   }
 
   const publicOrigin = getPublicOrigin(env);
-  if (!env.OURA_CLIENT_ID || !env.OURA_CLIENT_SECRET || !env.SYNC || !publicOrigin) {
+  const frontendUrl = getFrontendUrl(env);
+  if (!env.OURA_CLIENT_ID || !env.OURA_CLIENT_SECRET || !env.SYNC || !publicOrigin || !frontendUrl) {
     return jsonResponse({ error: 'Authentication is not configured.' }, 503, request, env);
   }
 
@@ -257,7 +246,7 @@ async function handleAuthCallback(request, env, url) {
   });
 
   const redirectWithError = (code) => {
-    const target = new URL(`${publicOrigin}/`);
+    const target = new URL(frontendUrl);
     target.searchParams.set('auth_error', code);
     const headers = baseHeaders({ 'Cache-Control': 'no-store', Location: target.toString() });
     headers.append('Set-Cookie', clearStateCookie);
@@ -310,6 +299,7 @@ async function handleAuthCallback(request, env, url) {
   const ttl = getSessionTtlSeconds(env);
   const now = Date.now();
   const expiresInSec = Number(tokenData.expires_in) || 3600;
+  const sessionExpiresAt = now + ttl * 1000;
   const sessionId = randomBase64Url(32);
   const sessionKey = `session:${await sha256Hex(sessionId)}`;
 
@@ -320,21 +310,86 @@ async function handleAuthCallback(request, env, url) {
       refreshToken: typeof tokenData.refresh_token === 'string' ? tokenData.refresh_token : null,
       expiresAt: now + expiresInSec * 1000,
       createdAt: now,
-      sessionExpiresAt: now + ttl * 1000,
+      sessionExpiresAt,
     }),
     { expirationTtl: ttl },
   );
 
-  const headers = baseHeaders({ 'Cache-Control': 'no-store', Location: `${publicOrigin}/` });
+  // One-time handoff code sent in URL fragment so GitHub Pages works in all browsers.
+  const handoffCode = randomBase64Url(32);
+  await env.SYNC.put(
+    `handoff:${await sha256Hex(handoffCode)}`,
+    JSON.stringify({ sessionId, sessionExpiresAt }),
+    { expirationTtl: HANDOFF_TTL_SECONDS },
+  );
+
+  const target = new URL(frontendUrl);
+  target.hash = `handoff=${handoffCode}`;
+  const headers = baseHeaders({ 'Cache-Control': 'no-store', Location: target.toString() });
   headers.append('Set-Cookie', clearStateCookie);
-  headers.append('Set-Cookie', buildCookie(sessionCookieName(isSecure), sessionId, {
-    maxAge: ttl,
-    secure: isSecure,
-  }));
   return new Response(null, { status: 302, headers });
 }
 
-async function handleAuthSession(request, env, url) {
+async function handleAuthExchange(request, env) {
+  if (request.method !== 'POST') {
+    return jsonResponse({ error: 'Method not allowed.' }, 405, request, env);
+  }
+
+  if (!isAllowedStateChangingOrigin(request, env)) {
+    return jsonResponse({ error: 'Origin not allowed.' }, 403, request, env, { cors: false });
+  }
+
+  if (!env.SYNC) {
+    return jsonResponse({ error: 'Authentication is not configured.' }, 503, request, env);
+  }
+
+  if (!(await allowRateLimit(request, env, 'auth_exchange', 20, 60_000))) {
+    return jsonResponse({ error: 'Too many requests.' }, 429, request, env);
+  }
+
+  const rawResult = await readBodyLimited(request, MAX_EXCHANGE_BYTES);
+  if (rawResult.tooLarge) {
+    return jsonResponse({ error: 'Payload too large.' }, 413, request, env);
+  }
+
+  let body;
+  try {
+    body = JSON.parse(rawResult.text);
+  } catch {
+    return jsonResponse({ error: 'Invalid request.' }, 400, request, env);
+  }
+
+  const code = typeof body?.code === 'string' ? body.code : '';
+  if (!code || code.length < 32 || code.length > 128) {
+    return jsonResponse({ error: 'Invalid handoff code.' }, 400, request, env);
+  }
+
+  const handoffKey = `handoff:${await sha256Hex(code)}`;
+  const rawHandoff = await env.SYNC.get(handoffKey);
+  await env.SYNC.delete(handoffKey);
+  if (!rawHandoff) {
+    return jsonResponse({ error: 'Handoff code expired or already used.' }, 401, request, env);
+  }
+
+  let handoff;
+  try {
+    handoff = JSON.parse(rawHandoff);
+  } catch {
+    return jsonResponse({ error: 'Invalid handoff record.' }, 401, request, env);
+  }
+  if (!handoff?.sessionId) {
+    return jsonResponse({ error: 'Invalid handoff record.' }, 401, request, env);
+  }
+
+  return jsonResponse(
+    { session_token: handoff.sessionId, expires_at: handoff.sessionExpiresAt || null },
+    200,
+    request,
+    env,
+  );
+}
+
+async function handleAuthSession(request, env) {
   if (request.method !== 'GET') {
     return jsonResponse({ error: 'Method not allowed.' }, 405, request, env);
   }
@@ -343,7 +398,7 @@ async function handleAuthSession(request, env, url) {
     return jsonResponse({ error: 'Origin not allowed.' }, 403, request, env, { cors: false });
   }
 
-  const loaded = await loadSession(request, env, url);
+  const loaded = await loadSession(request, env);
   if (!loaded) {
     return jsonResponse({ authenticated: false, expires_at: null }, 200, request, env);
   }
@@ -355,7 +410,7 @@ async function handleAuthSession(request, env, url) {
   );
 }
 
-async function handleAuthLogout(request, env, url) {
+async function handleAuthLogout(request, env) {
   if (request.method !== 'POST') {
     return jsonResponse({ error: 'Method not allowed.' }, 405, request, env);
   }
@@ -364,8 +419,7 @@ async function handleAuthLogout(request, env, url) {
     return jsonResponse({ error: 'Origin not allowed.' }, 403, request, env, { cors: false });
   }
 
-  const isSecure = useSecureCookies(env, url);
-  const loaded = await loadSession(request, env, url);
+  const loaded = await loadSession(request, env);
   if (loaded && env.SYNC) {
     await env.SYNC.delete(loaded.sessionKey);
     if (loaded.session.accessToken) {
@@ -373,19 +427,14 @@ async function handleAuthLogout(request, env, url) {
     }
   }
 
-  const response = jsonResponse({ ok: true }, 200, request, env);
-  response.headers.append('Set-Cookie', buildCookie(sessionCookieName(isSecure), '', {
-    maxAge: 0,
-    secure: isSecure,
-  }));
-  return response;
+  return jsonResponse({ ok: true }, 200, request, env);
 }
 
 /* -------------------------------------------------------------------------- */
 /* Locked-down API Proxy + /sync-status                                       */
 /* -------------------------------------------------------------------------- */
 
-async function handleSyncStatus(request, env, url) {
+async function handleSyncStatus(request, env) {
   if (request.method !== 'GET') {
     return jsonResponse({ error: 'Method not allowed.' }, 405, request, env);
   }
@@ -394,7 +443,7 @@ async function handleSyncStatus(request, env, url) {
     return jsonResponse({ error: 'Origin not allowed.' }, 403, request, env, { cors: false });
   }
 
-  const loaded = await loadSession(request, env, url);
+  const loaded = await loadSession(request, env);
   if (!loaded) {
     return jsonResponse({ error: 'Authentication required.' }, 401, request, env);
   }
@@ -437,7 +486,7 @@ async function handleApiProxy(request, env, url) {
     return jsonResponse({ error: validationError }, 400, request, env);
   }
 
-  const loaded = await loadSession(request, env, url);
+  const loaded = await loadSession(request, env);
   if (!loaded) {
     return jsonResponse({ error: 'Authentication required.' }, 401, request, env);
   }
@@ -447,17 +496,10 @@ async function handleApiProxy(request, env, url) {
   }
 
   let { session } = loaded;
-  const isSecure = useSecureCookies(env, url);
-
   if (session.expiresAt && Date.now() >= session.expiresAt - TOKEN_REFRESH_SKEW_MS) {
     const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session);
     if (!refreshed) {
-      const response = jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
-      response.headers.append('Set-Cookie', buildCookie(sessionCookieName(isSecure), '', {
-        maxAge: 0,
-        secure: isSecure,
-      }));
-      return response;
+      return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
     session = refreshed;
   }
@@ -475,12 +517,7 @@ async function handleApiProxy(request, env, url) {
   if (upstream.status === 401 && session.refreshToken) {
     const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session);
     if (!refreshed) {
-      const response = jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
-      response.headers.append('Set-Cookie', buildCookie(sessionCookieName(isSecure), '', {
-        maxAge: 0,
-        secure: isSecure,
-      }));
-      return response;
+      return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
     session = refreshed;
     upstream = await callOuraGet(target, session.accessToken);
@@ -493,12 +530,7 @@ async function handleApiProxy(request, env, url) {
 
   if (upstream.status === 401) {
     await env.SYNC.delete(loaded.sessionKey);
-    const response = jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
-    response.headers.append('Set-Cookie', buildCookie(sessionCookieName(isSecure), '', {
-      maxAge: 0,
-      secure: isSecure,
-    }));
-    return response;
+    return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
   }
 
   const headers = baseHeaders({ 'Cache-Control': 'no-store' });
@@ -705,8 +737,8 @@ async function handleWebhookSetup(request, env) {
         headers: {
           'Content-Type': 'application/json',
           'User-Agent': USER_AGENT,
-          'x-client-id': env.OURA_CLIENT_ID,
-          'x-client-secret': env.OURA_CLIENT_SECRET,
+          'x-client-id': String(env.OURA_CLIENT_ID).trim(),
+          'x-client-secret': String(env.OURA_CLIENT_SECRET).trim(),
         },
         body: JSON.stringify({
           callback_url: callbackUrl,
@@ -850,10 +882,10 @@ async function revokeOuraToken(accessToken) {
   }
 }
 
-async function loadSession(request, env, url) {
+async function loadSession(request, env) {
   if (!env.SYNC) return null;
-  const isSecure = useSecureCookies(env, url);
-  const sessionId = parseCookies(request.headers.get('Cookie')).get(sessionCookieName(isSecure)) || '';
+  // Opaque app session token only — never treat caller Authorization Bearer as Oura token.
+  const sessionId = (request.headers.get('X-Session-Token') || '').trim();
   if (!sessionId || sessionId.length < 32 || sessionId.length > 128) return null;
   const sessionKey = `session:${await sha256Hex(sessionId)}`;
   const raw = await env.SYNC.get(sessionKey);
@@ -980,10 +1012,6 @@ function useSecureCookies(env, url) {
   return !(env.DEV_MODE === 'true' && url.protocol === 'http:');
 }
 
-function sessionCookieName(isSecure) {
-  return isSecure ? '__Host-oura_session' : 'oura_session';
-}
-
 function oauthStateCookieName(isSecure) {
   return isSecure ? '__Host-oura_oauth_state' : 'oura_oauth_state';
 }
@@ -1008,10 +1036,23 @@ function getPublicOrigin(env) {
   }
 }
 
+function getFrontendUrl(env) {
+  const raw = (env.FRONTEND_ORIGIN || '').trim();
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    if (parsed.protocol !== 'https:' && !(env.DEV_MODE === 'true' && parsed.protocol === 'http:')) {
+      return null;
+    }
+    if (!isAllowedOrigin(parsed.origin, env)) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+
 export function getAllowedOrigins(env) {
   const origins = new Set();
-  const publicOrigin = getPublicOrigin(env);
-  if (publicOrigin) origins.add(publicOrigin);
   for (const entry of (env.ALLOWED_ORIGINS || '').split(',')) {
     const trimmed = entry.trim();
     if (!trimmed) continue;
@@ -1055,9 +1096,8 @@ function handlePreflight(request, env, pathname) {
   }
   const headers = baseHeaders({
     'Access-Control-Allow-Origin': origin,
-    'Access-Control-Allow-Credentials': 'true',
     'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, X-Session-Token',
     'Access-Control-Max-Age': '86400',
     Vary: 'Origin',
   });
@@ -1069,7 +1109,6 @@ function applyCorsHeaders(headers, request, env) {
   if (!origin) return;
   if (isAllowedOrigin(origin, env)) {
     headers.set('Access-Control-Allow-Origin', origin);
-    headers.set('Access-Control-Allow-Credentials', 'true');
     headers.set('Vary', 'Origin');
   }
 }
@@ -1080,18 +1119,6 @@ function baseHeaders(extra = {}) {
     headers.set(key, value);
   }
   return headers;
-}
-
-function applySecurityHeaders(response) {
-  const headers = new Headers(response.headers);
-  for (const [key, value] of Object.entries(BASE_SECURITY_HEADERS)) {
-    if (!headers.has(key)) headers.set(key, value);
-  }
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers,
-  });
 }
 
 function jsonResponse(body, status, request, env, { cors = true } = {}) {

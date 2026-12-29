@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   checkSession,
+  clearSession,
   consumeAuthRedirect,
   logout,
   purgeLegacyStorage,
@@ -61,7 +62,6 @@ export function useDashboard() {
   const [loading, setLoading] = useState(false);
   const [connected, setConnected] = useState(false);
   const didInitRef = useRef(false);
-  const authNoticeRef = useRef(null);
 
   const persistUi = useCallback((patch) => {
     setUi((prev) => {
@@ -100,6 +100,14 @@ export function useDashboard() {
 
   const load = useCallback(async ({ force = false } = {}) => {
     setLoading(true);
+    let authNotice = null;
+    if (!didInitRef.current) {
+      didInitRef.current = true;
+      purgeLegacyStorage();
+      authNotice = await consumeAuthRedirect();
+      if (authNotice) setNotice(authNotice);
+    }
+
     const cached = await loadCachedDashboard(Number(days));
     if (cached && !force) {
       setDashboard(cached);
@@ -114,15 +122,12 @@ export function useDashboard() {
         clearCache();
         setDashboard(null);
         setConnected(false);
-        const authNotice = authNoticeRef.current;
-        authNoticeRef.current = null;
-        setNotice(authNotice || {
+        setNotice(authNotice?.error ? authNotice : {
           message: 'Connect your Oura account to get started.',
           error: false,
         });
         return;
       }
-      authNoticeRef.current = null;
       setConnected(true);
       const data = await fetchDashboard(Number(days), {
         force,
@@ -137,6 +142,7 @@ export function useDashboard() {
       });
     } catch (error) {
       if (error.status === 401) {
+        clearSession();
         clearCache();
         setDashboard(null);
         setConnected(false);
@@ -151,17 +157,11 @@ export function useDashboard() {
         setNotice({ message: error.message, error: true });
       }
     } finally {
-      didInitRef.current = true;
       setLoading(false);
     }
   }, [days]);
 
   useEffect(() => {
-    if (!didInitRef.current) {
-      purgeLegacyStorage();
-      const authNotice = consumeAuthRedirect();
-      if (authNotice) authNoticeRef.current = authNotice;
-    }
     const handle = window.setTimeout(() => {
       void load();
     }, 0);
