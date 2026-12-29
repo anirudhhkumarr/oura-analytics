@@ -4,6 +4,7 @@ import { describe, it, beforeEach, afterEach } from 'node:test';
 import {
   ALLOWED_COLLECTIONS,
   OAUTH_SCOPE,
+  TokenRefresher,
   constantTimeEqual,
   handleRequest,
   isFreshWebhookTimestamp,
@@ -437,6 +438,52 @@ describe('oura-proxy security hardening', () => {
       env,
     );
     assert.equal((await sessionRes.json()).authenticated, true);
+  });
+
+  it('TokenRefresher coalesces concurrent refreshes into one single-use token call', async () => {
+    const env = makeEnv();
+    const sessionKey = 'session:test-lock';
+    const staleSession = {
+      accessToken: 'expired-access',
+      refreshToken: 'single-use-refresh',
+      expiresAt: Date.now() - 5_000,
+      sessionExpiresAt: Date.now() + 3_600_000,
+    };
+    await env.SYNC.put(sessionKey, JSON.stringify(staleSession));
+
+    let tokenCalls = 0;
+    globalThis.fetch = async (url) => {
+      assert.equal(url, 'https://api.ouraring.com/oauth/token');
+      tokenCalls += 1;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      return new Response(
+        JSON.stringify({
+          access_token: 'fresh-access',
+          refresh_token: 'fresh-refresh',
+          expires_in: 3600,
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    };
+
+    const refresher = new TokenRefresher({}, env);
+    const results = await Promise.all(
+      Array.from({ length: 5 }, () => refresher.fetch(new Request('https://token-refresher.internal/refresh', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ sessionKey, currentSession: staleSession, force: false }),
+      }))),
+    );
+
+    assert.equal(tokenCalls, 1);
+    for (const res of results) {
+      assert.equal(res.status, 200);
+      const data = await res.json();
+      assert.equal(data.ok, true);
+      assert.equal(data.session.accessToken, 'fresh-access');
+    }
+    const stored = JSON.parse(await env.SYNC.get(sessionKey));
+    assert.equal(stored.refreshToken, 'fresh-refresh');
   });
 
   it('fails closed on webhooks, enforces timestamp freshness, signature, size limit, and replay dedupe', async () => {

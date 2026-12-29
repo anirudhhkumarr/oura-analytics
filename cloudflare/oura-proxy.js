@@ -24,8 +24,11 @@
  *   - Least-privilege scopes: `email` and `personal` are intentionally excluded.
  */
 
+import { TokenRefresher, exchangeOuraToken, refreshWithLock } from './token-refresher.js';
+
+export { TokenRefresher };
+
 const OURA_AUTHORIZE_URL = 'https://cloud.ouraring.com/oauth/authorize';
-const OURA_TOKEN_URL = 'https://api.ouraring.com/oauth/token';
 const OURA_REVOKE_URL = 'https://api.ouraring.com/oauth/revoke';
 const OURA_API_ORIGIN = 'https://api.ouraring.com';
 const OURA_WEBHOOK_SUBSCRIPTION_URL = `${OURA_API_ORIGIN}/v2/webhook/subscription`;
@@ -497,7 +500,9 @@ async function handleApiProxy(request, env, url) {
 
   let { session } = loaded;
   if (session.expiresAt && Date.now() >= session.expiresAt - TOKEN_REFRESH_SKEW_MS) {
-    const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session);
+    const refreshed = await refreshWithLock(env, loaded.sessionKey, session, {
+      defaultTtlSeconds: getSessionTtlSeconds(env),
+    });
     if (!refreshed) {
       return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
@@ -519,7 +524,10 @@ async function handleApiProxy(request, env, url) {
       await env.SYNC.delete(loaded.sessionKey);
       return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
-    const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session, { force: true });
+    const refreshed = await refreshWithLock(env, loaded.sessionKey, session, {
+      force: true,
+      defaultTtlSeconds: getSessionTtlSeconds(env),
+    });
     if (!refreshed) {
       return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
@@ -846,31 +854,6 @@ function bytesToBase64Url(bytes) {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
-async function exchangeOuraToken(env, params) {
-  const clientId = String(env.OURA_CLIENT_ID || '').trim();
-  const clientSecret = String(env.OURA_CLIENT_SECRET || '').trim();
-  const basic = btoa(`${clientId}:${clientSecret}`);
-  const response = await fetch(OURA_TOKEN_URL, {
-    method: 'POST',
-    headers: {
-      Authorization: `Basic ${basic}`,
-      'Content-Type': 'application/x-www-form-urlencoded',
-      Accept: 'application/json',
-      'User-Agent': USER_AGENT,
-    },
-    body: new URLSearchParams(params).toString(),
-    redirect: 'manual',
-  });
-  if (!response.ok) {
-    const errBody = await response.json().catch(() => null);
-    const errCode = typeof errBody?.error === 'string' ? errBody.error : 'unknown';
-    console.error('oura_token_exchange_failed', { status: response.status, error: errCode });
-    return null;
-  }
-  const data = await response.json().catch(() => null);
-  return data && typeof data === 'object' ? data : null;
-}
-
 async function revokeOuraToken(accessToken) {
   const revokeUrl = new URL(OURA_REVOKE_URL);
   revokeUrl.searchParams.set('access_token', accessToken);
@@ -907,51 +890,6 @@ async function loadSession(request, env) {
   } catch {
     return null;
   }
-}
-
-async function refreshSessionTokens(env, sessionKey, currentSession, { force = false } = {}) {
-  if (!currentSession.refreshToken || !env.OURA_CLIENT_ID || !env.OURA_CLIENT_SECRET || !env.SYNC) {
-    await env.SYNC?.delete(sessionKey);
-    return null;
-  }
-
-  // Re-read KV right before refreshing to reduce races on single-use refresh tokens.
-  const latestRaw = await env.SYNC.get(sessionKey);
-  let latest = currentSession;
-  if (latestRaw) {
-    try {
-      latest = JSON.parse(latestRaw) || currentSession;
-    } catch {
-      latest = currentSession;
-    }
-  }
-  const alreadyRotated = latest?.accessToken && latest.accessToken !== currentSession.accessToken;
-  if (alreadyRotated || (!force && latest?.expiresAt && Date.now() < latest.expiresAt - TOKEN_REFRESH_SKEW_MS)) {
-    return latest;
-  }
-
-  const tokenData = await exchangeOuraToken(env, {
-    grant_type: 'refresh_token',
-    refresh_token: latest.refreshToken,
-  });
-  if (!tokenData?.access_token) {
-    await env.SYNC.delete(sessionKey);
-    return null;
-  }
-
-  const now = Date.now();
-  const expiresInSec = Number(tokenData.expires_in) || 3600;
-  const updated = {
-    ...latest,
-    accessToken: tokenData.access_token,
-    refreshToken: typeof tokenData.refresh_token === 'string' ? tokenData.refresh_token : latest.refreshToken,
-    expiresAt: now + expiresInSec * 1000,
-  };
-  const remainingTtl = updated.sessionExpiresAt
-    ? Math.max(60, Math.floor((updated.sessionExpiresAt - now) / 1000))
-    : getSessionTtlSeconds(env);
-  await env.SYNC.put(sessionKey, JSON.stringify(updated), { expirationTtl: remainingTtl });
-  return updated;
 }
 
 function validateQueryParams(searchParams) {

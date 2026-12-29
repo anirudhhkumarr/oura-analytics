@@ -12,6 +12,16 @@ ALLOWED_ORIGINS = "https://anirudhhkumarr.github.io"
 binding = "SYNC"
 id = "434615ec8c3140959db9a6b76a9430bc"
 
+# SQLite-backed Durable Object (supported on Workers Free plan) for locking
+# single-use Oura refresh token rotations per session during parallel fetches.
+[[durable_objects.bindings]]
+name = "TOKEN_REFRESHER"
+class_name = "TokenRefresher"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["TokenRefresher"]
+
 # Optional multi-isolate rate limiting binding (in addition to per-isolate fallback):
 # [[ratelimits]]
 # name = "RATE_LIMITER"

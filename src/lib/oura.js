@@ -179,18 +179,32 @@ export async function fetchDashboard(days, { force = false, onProgress } = {}) {
 
   const errors = {};
   let fetchedAny = false;
-  for (const { name, path, range } of COLLECTIONS) {
-    const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
-    const query = rangeQuery(range, windowStart, endDay);
-    try {
-      const page = await oura(path, query);
-      await upsertCollectionItems(name, page.data || []);
-      fetchedAny = true;
-    } catch (error) {
-      if (error.status === 401) throw error;
-      errors[name] = error.message;
+  let authError = null;
+  const FETCH_CONCURRENCY = 5;
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < COLLECTIONS.length && !authError) {
+      const { name, path, range } = COLLECTIONS[nextIndex];
+      nextIndex += 1;
+      const windowStart = DENSE_TIMESERIES.has(name) ? mutableStart : fetchStart;
+      const query = rangeQuery(range, windowStart, endDay);
+      try {
+        const page = await oura(path, query);
+        await upsertCollectionItems(name, page.data || []);
+        fetchedAny = true;
+      } catch (error) {
+        if (error.status === 401) {
+          authError = error;
+          return;
+        }
+        errors[name] = error.message;
+      }
     }
   }
+
+  await Promise.all(Array.from({ length: Math.min(FETCH_CONCURRENCY, COLLECTIONS.length) }, () => worker()));
+  if (authError) throw authError;
 
   if (!fetchedAny && Object.keys(errors).length) {
     throw new Error(Object.values(errors)[0] || 'All Oura API requests failed.');
