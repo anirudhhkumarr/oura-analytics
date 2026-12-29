@@ -514,8 +514,12 @@ async function handleApiProxy(request, env, url) {
   }
 
   let upstream = await callOuraGet(target, session.accessToken);
-  if (upstream.status === 401 && session.refreshToken) {
-    const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session);
+  if (upstream.status === 401) {
+    if (!session.refreshToken) {
+      await env.SYNC.delete(loaded.sessionKey);
+      return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
+    }
+    const refreshed = await refreshSessionTokens(env, loaded.sessionKey, session, { force: true });
     if (!refreshed) {
       return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
     }
@@ -529,8 +533,10 @@ async function handleApiProxy(request, env, url) {
   }
 
   if (upstream.status === 401) {
-    await env.SYNC.delete(loaded.sessionKey);
-    return jsonResponse({ error: 'Session expired. Please reconnect.' }, 401, request, env);
+    // Token is freshly valid/refreshed, so a 401 here indicates collection-level
+    // permission/feature access rather than an expired session.
+    console.error('oura_collection_unauthorized', { collection: match[1], status: upstream.status });
+    return jsonResponse({ error: 'Collection unavailable or unauthorized.' }, 403, request, env);
   }
 
   const headers = baseHeaders({ 'Cache-Control': 'no-store' });
@@ -903,7 +909,7 @@ async function loadSession(request, env) {
   }
 }
 
-async function refreshSessionTokens(env, sessionKey, currentSession) {
+async function refreshSessionTokens(env, sessionKey, currentSession, { force = false } = {}) {
   if (!currentSession.refreshToken || !env.OURA_CLIENT_ID || !env.OURA_CLIENT_SECRET || !env.SYNC) {
     await env.SYNC?.delete(sessionKey);
     return null;
@@ -919,7 +925,8 @@ async function refreshSessionTokens(env, sessionKey, currentSession) {
       latest = currentSession;
     }
   }
-  if (latest?.expiresAt && Date.now() < latest.expiresAt - TOKEN_REFRESH_SKEW_MS) {
+  const alreadyRotated = latest?.accessToken && latest.accessToken !== currentSession.accessToken;
+  if (alreadyRotated || (!force && latest?.expiresAt && Date.now() < latest.expiresAt - TOKEN_REFRESH_SKEW_MS)) {
     return latest;
   }
 

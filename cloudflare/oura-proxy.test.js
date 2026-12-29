@@ -383,6 +383,62 @@ describe('oura-proxy security hardening', () => {
     assert.ok(!saved.includes('old-refresh'));
   });
 
+  it('returns 403 without deleting session when a single collection returns 401 after refresh', async () => {
+    const env = makeEnv();
+    const loginRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/login`, { headers: { 'CF-Connecting-IP': nextIp() } }),
+      env,
+    );
+    const state = new URL(loginRes.headers.get('Location')).searchParams.get('state');
+    globalThis.fetch = async () => new Response(
+      JSON.stringify({ access_token: 'valid-access', refresh_token: 'valid-refresh', expires_in: 86400 }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+    const cbRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/callback?code=c&state=${state}`, {
+        headers: { Cookie: `__Host-oura_oauth_state=${state}`, 'CF-Connecting-IP': nextIp() },
+      }),
+      env,
+    );
+    const handoffCode = new URLSearchParams(new URL(cbRes.headers.get('Location')).hash.slice(1)).get('handoff');
+    const exRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/exchange`, {
+        method: 'POST',
+        headers: { Origin: FRONTEND_ORIGIN, 'Content-Type': 'application/json', 'CF-Connecting-IP': nextIp() },
+        body: JSON.stringify({ code: handoffCode }),
+      }),
+      env,
+    );
+    const sessionToken = (await exRes.json()).session_token;
+
+    globalThis.fetch = async (url) => {
+      if (url === 'https://api.ouraring.com/oauth/token') {
+        return new Response(
+          JSON.stringify({ access_token: 'refreshed-access', refresh_token: 'refreshed-refresh', expires_in: 86400 }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(JSON.stringify({ detail: 'Unauthorized' }), { status: 401 });
+    };
+
+    const res = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/api/v2/usercollection/blood_glucose`, {
+        headers: { Origin: FRONTEND_ORIGIN, 'X-Session-Token': sessionToken },
+      }),
+      env,
+    );
+    assert.equal(res.status, 403);
+
+    // Session remains active in KV for the other collections.
+    const sessionRes = await handleRequest(
+      new Request(`${WORKER_ORIGIN}/auth/session`, {
+        headers: { Origin: FRONTEND_ORIGIN, 'X-Session-Token': sessionToken },
+      }),
+      env,
+    );
+    assert.equal((await sessionRes.json()).authenticated, true);
+  });
+
   it('fails closed on webhooks, enforces timestamp freshness, signature, size limit, and replay dedupe', async () => {
     const missingEnv = makeEnv({ OURA_CLIENT_SECRET: '' });
     assert.equal(
