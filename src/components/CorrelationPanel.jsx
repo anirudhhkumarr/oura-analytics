@@ -24,11 +24,20 @@ export default function CorrelationPanel({
       return pearson(points.map((p) => p.x), points.map((p) => p.y));
     }));
     const pairs = [];
+    const seen = new Set();
     for (let i = 0; i < rowKeys.length; i += 1) {
       for (let j = 0; j < cols.length; j += 1) {
-        if (lag === 0 && rowKeys[i] === cols[j]) continue;
+        const x = rowKeys[i];
+        const y = cols[j];
+        if (lag === 0 && x === y) continue;
         const r = matrix[i][j];
-        if (r != null) pairs.push({ x: rowKeys[i], y: cols[j], r });
+        if (r == null) continue;
+        if (lag === 0) {
+          const pairId = x < y ? `${x}|${y}` : `${y}|${x}`;
+          if (seen.has(pairId)) continue;
+          seen.add(pairId);
+        }
+        pairs.push({ x, y, r });
       }
     }
     pairs.sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
