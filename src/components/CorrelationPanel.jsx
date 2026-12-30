@@ -4,6 +4,8 @@ import { currentMetricLabel, laggedMetricLabel, partitionMetrics } from '../lib/
 import { paired } from '../lib/series.js';
 import { heatColor, pearson } from '../lib/stats.js';
 
+const MIN_CORR_DAYS = 10;
+
 export default function CorrelationPanel({
   rows,
   metrics,
@@ -28,18 +30,33 @@ export default function CorrelationPanel({
     // Cell [row][col] = corr(row at t−lag, col at t): how the row affects the column.
     const matrix = rowKeys.map((rowKey) => cols.map((colKey) => {
       const points = paired(rows, rowKey, colKey, lag);
-      return pearson(points.map((p) => p.x), points.map((p) => p.y));
+      if (points.length < MIN_CORR_DAYS) return { r: null, n: points.length };
+      return {
+        r: pearson(points.map((p) => p.x), points.map((p) => p.y)),
+        n: points.length,
+      };
     }));
     const pairs = [];
+    const seen = new Set();
     for (let i = 0; i < rowKeys.length; i += 1) {
       for (let j = 0; j < cols.length; j += 1) {
-        if (lag === 0 && rowKeys[i] === cols[j]) continue;
-        const r = matrix[i][j];
-        if (r != null) pairs.push({ x: rowKeys[i], y: cols[j], r });
+        const x = rowKeys[i];
+        const y = cols[j];
+        if (lag === 0 && x === y) continue;
+        const { r, n } = matrix[i][j];
+        if (r == null) continue;
+        if (lag === 0) {
+          const pairId = x < y ? `${x}|${y}` : `${y}|${x}`;
+          if (seen.has(pairId)) continue;
+          seen.add(pairId);
+        }
+        pairs.push({ x, y, r, n });
       }
     }
-    pairs.sort((a, b) => Math.abs(b.r) - Math.abs(a.r));
+    // Rank by correlation magnitude weighted by sqrt(n) so tiny-sample flukes don't dominate.
+    pairs.sort((a, b) => (Math.abs(b.r) * Math.sqrt(b.n)) - (Math.abs(a.r) * Math.sqrt(a.n)));
     const top = pairs[0];
+    const arrow = lag > 0 ? '→' : '↔';
     const strength = top && Math.abs(top.r) >= 0.6 ? 'strong'
       : top && Math.abs(top.r) >= 0.3 ? 'moderate'
         : 'mild';
@@ -49,10 +66,12 @@ export default function CorrelationPanel({
       matrix,
       pairs: pairs.slice(0, 5),
       insight: top
-        ? `Strongest: ${laggedMetricLabel(top.x, lag)} → ${currentMetricLabel(top.y, lag)} (${strength}, ${top.r.toFixed(2)}). Tap a cell to explore it below.`
-        : 'Not enough shared days yet to compare these metrics.',
+        ? `Strongest: ${laggedMetricLabel(top.x, lag)} ${arrow} ${currentMetricLabel(top.y, lag)} (${strength}, ${top.r.toFixed(2)}, ${top.n}d). Tap a cell to explore it below.`
+        : `Need at least ${MIN_CORR_DAYS} shared days to compare these metrics.`,
     };
   }, [rows, metrics, visibleRows, selected, lag]);
+
+  const arrow = lag > 0 ? '→' : '↔';
 
   return (
     <section className="panel" id="corr-panel">
@@ -62,7 +81,7 @@ export default function CorrelationPanel({
           <p className="hint">
             {lag > 0
               ? 'Select columns to study. Rows show earlier metrics that may affect them.'
-              : 'Select columns to study. Rows show what may affect them.'}
+              : 'Select columns to study. Rows show what may move with them.'}
           </p>
         </div>
       </div>
@@ -89,12 +108,12 @@ export default function CorrelationPanel({
                 <tr key={rowKey}>
                   <th>{laggedMetricLabel(rowKey, lag)}</th>
                   {result.cols.map((colKey, j) => {
-                    const r = result.matrix[i][j];
+                    const { r, n } = result.matrix[i][j];
                     return (
                       <td
                         key={colKey}
                         style={{ background: heatColor(r) }}
-                        title={`${laggedMetricLabel(rowKey, lag)} → ${currentMetricLabel(colKey, lag)}`}
+                        title={`${laggedMetricLabel(rowKey, lag)} ${arrow} ${currentMetricLabel(colKey, lag)} (${n}d)`}
                         onClick={() => onPickRegression(rowKey, colKey)}
                       >
                         {r == null ? '—' : r.toFixed(2)}
@@ -110,7 +129,7 @@ export default function CorrelationPanel({
       <ul className="pairs">
         {result.pairs.map((pair) => (
           <li key={`${pair.x}-${pair.y}`}>
-            {laggedMetricLabel(pair.x, lag)} → {currentMetricLabel(pair.y, lag)}: {pair.r.toFixed(2)} ({pair.r >= 0 ? 'move together' : 'move opposite'})
+            {laggedMetricLabel(pair.x, lag)} {arrow} {currentMetricLabel(pair.y, lag)}: {pair.r.toFixed(2)} ({pair.r >= 0 ? 'move together' : 'move opposite'}, {pair.n}d)
           </li>
         ))}
       </ul>

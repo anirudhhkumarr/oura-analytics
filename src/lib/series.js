@@ -95,12 +95,6 @@ export function buildDailySeries(raw = {}) {
       activity_training_vol: item.contributors?.training_volume ?? null,
     });
   }
-  for (const item of raw.daily_stress?.data || []) {
-    mergeDay(map, dayKey(item), {
-      stress_high: secToMin(item.stress_high),
-      recovery_high: secToMin(item.recovery_high),
-    });
-  }
   for (const item of raw.daily_spo2?.data || []) {
     mergeDay(map, dayKey(item), {
       spo2: item.spo2_percentage?.average ?? null,
@@ -109,7 +103,6 @@ export function buildDailySeries(raw = {}) {
   }
   for (const item of raw.daily_cardiovascular_age?.data || []) {
     mergeDay(map, dayKey(item), {
-      vascular_age: item.vascular_age,
       pulse_wave_velocity: item.pulse_wave_velocity,
     });
   }
