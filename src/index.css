@@ -387,6 +387,22 @@ table.heatmap th {
   background: rgba(9, 17, 30, 0.55);
 }
 
+table.heatmap .sort-btn {
+  border: none;
+  border-radius: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  padding: 0;
+  width: 100%;
+  cursor: pointer;
+}
+
+table.heatmap .sort-btn:hover,
+table.heatmap .sort-btn.active {
+  color: var(--accent);
+}
+
 table.heatmap td { cursor: pointer }
 table.heatmap td:hover { outline: 1px solid var(--accent) }
 
