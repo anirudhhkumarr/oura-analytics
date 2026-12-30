@@ -256,20 +256,11 @@ button:disabled {
 .panel-head h2 { margin: 0 }
 .panel-head .hint { margin-bottom: 0 }
 
-.metric-picker {
-  margin-bottom: 16px;
-}
-
 .metric-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
   gap: 8px 12px;
-}
-
-.metric-more-btn {
-  margin-top: 8px;
-  padding: 5px 10px;
-  font-size: 0.82rem;
+  margin-bottom: 16px;
 }
 
 .metric-option {

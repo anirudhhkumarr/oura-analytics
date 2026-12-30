@@ -8,15 +8,13 @@ import {
 } from 'chart.js';
 import { Chart } from 'react-chartjs-2';
 import { useMemo } from 'react';
-import { currentMetricLabel, laggedMetricLabel, partitionMetrics } from '../lib/metrics.js';
+import { currentMetricLabel, laggedMetricLabel } from '../lib/metrics.js';
 import { paired } from '../lib/series.js';
 import { ols } from '../lib/stats.js';
 
 ChartJS.register(LinearScale, PointElement, LineElement, Tooltip, Legend);
 
 export default function RegressionPanel({ rows, metrics, xKey, yKey, onAxesChange, lag }) {
-  const { core, extra } = useMemo(() => partitionMetrics(metrics), [metrics]);
-
   const result = useMemo(() => {
     if (!xKey || !yKey || xKey === yKey) {
       return { insight: 'Pick two different metrics to compare.', chart: null };
@@ -101,19 +99,6 @@ export default function RegressionPanel({ rows, metrics, xKey, yKey, onAxesChang
     };
   }, [rows, xKey, yKey, lag]);
 
-  const renderOptions = (formatLabel) => (
-    extra.length > 0 ? (
-      <>
-        <optgroup label="Core">
-          {core.map((key) => <option key={key} value={key}>{formatLabel(key, lag)}</option>)}
-        </optgroup>
-        <optgroup label="More">
-          {extra.map((key) => <option key={key} value={key}>{formatLabel(key, lag)}</option>)}
-        </optgroup>
-      </>
-    ) : metrics.map((key) => <option key={key} value={key}>{formatLabel(key, lag)}</option>)
-  );
-
   return (
     <section className="panel" id="reg-panel">
       <div className="panel-head">
@@ -130,13 +115,17 @@ export default function RegressionPanel({ rows, metrics, xKey, yKey, onAxesChang
         <label className="field">
           <span>{lag > 0 ? 'Earlier metric' : 'This metric'}</span>
           <select value={xKey || ''} onChange={(e) => onAxesChange(e.target.value, yKey)}>
-            {renderOptions(laggedMetricLabel)}
+            {metrics.map((key) => (
+              <option key={key} value={key}>{laggedMetricLabel(key, lag)}</option>
+            ))}
           </select>
         </label>
         <label className="field">
           <span>{lag > 0 ? 'Later metric' : 'Compared with'}</span>
           <select value={yKey || ''} onChange={(e) => onAxesChange(xKey, e.target.value)}>
-            {renderOptions(currentMetricLabel)}
+            {metrics.map((key) => (
+              <option key={key} value={key}>{currentMetricLabel(key, lag)}</option>
+            ))}
           </select>
         </label>
       </div>

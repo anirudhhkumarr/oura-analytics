@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { useMemo } from 'react';
 import MetricPicker from './MetricPicker.jsx';
-import { currentMetricLabel, laggedMetricLabel, partitionMetrics } from '../lib/metrics.js';
+import { currentMetricLabel, laggedMetricLabel } from '../lib/metrics.js';
 import { paired } from '../lib/series.js';
 import { heatColor, pearson } from '../lib/stats.js';
 
@@ -12,16 +12,9 @@ export default function CorrelationPanel({
   lag,
   onPickRegression,
 }) {
-  const [showAll, setShowAll] = useState(false);
-
-  const visibleRows = useMemo(() => {
-    if (showAll) return metrics;
-    return partitionMetrics(metrics, selected).core;
-  }, [metrics, selected, showAll]);
-
   const result = useMemo(() => {
     const cols = selected.filter((key) => metrics.includes(key));
-    const rowKeys = visibleRows;
+    const rowKeys = metrics;
     if (!cols.length) {
       return { insight: 'Pick at least one column metric to compare.', matrix: null, pairs: [] };
     }
@@ -52,7 +45,7 @@ export default function CorrelationPanel({
         ? `Strongest: ${laggedMetricLabel(top.x, lag)} → ${currentMetricLabel(top.y, lag)} (${strength}, ${top.r.toFixed(2)}). Tap a cell to explore it below.`
         : 'Not enough shared days yet to compare these metrics.',
     };
-  }, [rows, metrics, visibleRows, selected, lag]);
+  }, [rows, metrics, selected, lag]);
 
   return (
     <section className="panel" id="corr-panel">
@@ -66,13 +59,7 @@ export default function CorrelationPanel({
           </p>
         </div>
       </div>
-      <MetricPicker
-        metrics={metrics}
-        selected={selected}
-        onChange={onSelectedChange}
-        expanded={showAll}
-        onToggleExpanded={() => setShowAll((prev) => !prev)}
-      />
+      <MetricPicker metrics={metrics} selected={selected} onChange={onSelectedChange} />
       {result.matrix ? (
         <div className="heatmap-wrap">
           <table className="heatmap">

@@ -23,25 +23,17 @@ const DENSE_TIMESERIES = new Set(['interbeat_interval']);
  * date: start_date/end_date · datetime: start_datetime/end_datetime · none: no range filter
  */
 const COLLECTIONS = [
-  { name: 'daily_sleep', path: '/usercollection/daily_sleep', range: 'date' },
   { name: 'daily_readiness', path: '/usercollection/daily_readiness', range: 'date' },
   { name: 'daily_activity', path: '/usercollection/daily_activity', range: 'date' },
-  { name: 'daily_stress', path: '/usercollection/daily_stress', range: 'date' },
-  { name: 'daily_resilience', path: '/usercollection/daily_resilience', range: 'date' },
   { name: 'daily_spo2', path: '/usercollection/daily_spo2', range: 'date' },
   { name: 'daily_cardiovascular_age', path: '/usercollection/daily_cardiovascular_age', range: 'date' },
   { name: 'vo2_max', path: '/usercollection/vO2_max', range: 'date' },
   { name: 'sleep_time', path: '/usercollection/sleep_time', range: 'date' },
   { name: 'sleep', path: '/usercollection/sleep', range: 'date' },
   { name: 'workout', path: '/usercollection/workout', range: 'date' },
-  { name: 'session', path: '/usercollection/session', range: 'date' },
-  { name: 'rest_mode_period', path: '/usercollection/rest_mode_period', range: 'date' },
-  { name: 'tag', path: '/usercollection/tag', range: 'date' },
-  { name: 'enhanced_tag', path: '/usercollection/enhanced_tag', range: 'date' },
   { name: 'blood_glucose', path: '/usercollection/blood_glucose', range: 'date' },
   { name: 'activation_status', path: '/usercollection/activation_status', range: 'date' },
   { name: 'heartrate', path: '/usercollection/heartrate', range: 'datetime' },
-  { name: 'ring_battery_level', path: '/usercollection/ring_battery_level', range: 'datetime' },
   { name: 'interbeat_interval', path: '/usercollection/interbeat_interval', range: 'datetime' },
   { name: 'ring_configuration', path: '/usercollection/ring_configuration', range: 'none' },
 ];
@@ -132,17 +124,6 @@ function chunkDateRange(startDay, endDay, chunkDays = 7) {
 }
 
 function buildDashboard(raw) {
-  const byDay = new Map();
-  for (const [key, collection] of [
-    ['sleep_score', raw.daily_sleep?.data],
-    ['readiness_score', raw.daily_readiness?.data],
-    ['activity_score', raw.daily_activity?.data],
-  ]) {
-    for (const item of collection || []) {
-      byDay.set(item.day, { ...(byDay.get(item.day) || { day: item.day }), [key]: item.score });
-    }
-  }
-  const daily = [...byDay.values()].sort((a, b) => a.day.localeCompare(b.day));
   const latest = (rows) => rows?.[rows.length - 1] || {};
   const sleepRows = raw.sleep?.data || [];
   const latestLongSleep = [...sleepRows].reverse().find((s) => s?.type === 'long_sleep')
@@ -153,7 +134,6 @@ function buildDashboard(raw) {
   const round1 = (val) => (Number.isFinite(val) ? Math.round(val * 10) / 10 : null);
 
   return {
-    daily,
     raw,
     errors: raw.__errors || {},
     collection_counts: Object.fromEntries(
